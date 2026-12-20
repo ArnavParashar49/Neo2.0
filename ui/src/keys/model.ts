@@ -4,7 +4,7 @@
 // would be refused.
 
 import { LEGACY, PROVIDERS, brainName, modelOf, providerOf, refFor, show } from "./catalog.ts";
-import { keyish } from "./keyshape.ts";
+import { cleanKey, keyish } from "./keyshape.ts";
 import type { BrainsDetail, CatalogTemplate, CustomEndpoint, KeyEntry, KeyTestResult, ModelEntry, ModelsResult, Result } from "./types.ts";
 
 export type Role = "brain" | "quick" | "eyes";
@@ -16,6 +16,25 @@ export const ROLE_NAME: Readonly<Record<string, string>> = {
 };
 
 const DOTS = "••••";
+
+/** Leave existing rotation keys alone unless the user explicitly replaces or clears them. */
+export function rotationKeys(raw: string, clear: boolean): { extra?: string[] } | { problem: string } {
+  if (clear) return { extra: [] };
+  if (!raw.trim()) return {};
+  const parts = raw.split(",");
+  if (parts.length > 10) return { problem: "You can save up to 10 extra keys." };
+  const extra = [];
+  for (const part of parts) {
+    const result = cleanKey(part);
+    if (!result.ok) return { problem: "Check each extra key. " + result.problem };
+    extra.push(result.key);
+  }
+  return { extra };
+}
+
+export function hasSavedKey(entry: KeyEntry | undefined): boolean {
+  return !!entry && (entry.source === "saved" || !!entry.saved || !!entry.also?.includes("saved"));
+}
 
 /** "Saved ••••x9Qa", "From environment", "From ~/.neo/.env", "Not set". */
 export function sourceText(e: KeyEntry | undefined): string {
@@ -49,7 +68,7 @@ export function testText(r: KeyTestResult | Result): string {
   const credit = t.credit as Record<string, unknown> | null | undefined;
   if (r.ok && credit && typeof credit.limit === "number" && typeof credit.usage === "number") {
     parts.push(`$${(credit.limit - credit.usage).toFixed(2)} of $${credit.limit.toFixed(2)} left`);
-  } else if (r.ok && credit && typeof credit.balance === "string") {
+  } else if (r.ok && credit && (typeof credit.balance === "string" || typeof credit.balance === "number")) {
     parts.push(`balance ${credit.balance}${typeof credit.currency === "string" ? " " + credit.currency : ""}`);
   }
   return parts.join(" · ") + ".";
@@ -60,9 +79,12 @@ export function errorText(code: string, message?: string): string {
   if (message && (code === "bad_key" || code === "no_access" || code === "no_credit" || code === "wrong_provider")) return message;
   switch (code) {
     case "invalid": return "NEO can't use that as it is.";
+    case "busy": return "Another settings change is still being saved. Try again when it finishes.";
     case "bad_key": return "The provider didn't accept that key.";
     case "no_access": return "That key can't use the API from here (region, project or permission).";
     case "no_credit": return "That account has no credit left.";
+    case "rate_limited": return "The provider is rate limiting requests. Try again later.";
+    case "unreachable": return "NEO couldn't reach the provider. Check the connection and try again.";
     case "store_failed": return "NEO couldn't save it. Check that ~/.neo is yours and not full.";
     case "offline": case "disconnected": return "NEO's core isn't connected right now. Try again in a moment.";
     case "timeout": return "NEO's core didn't answer in time. Try again.";
@@ -75,6 +97,17 @@ export function errorText(code: string, message?: string): string {
     case "needs_key": return "The base URL moved to another host: paste the endpoint's key again (NEO never sends a saved key somewhere new).";
     default: return "That didn't work. Try again.";
   }
+}
+
+export function keySaveError(r: Result): string {
+  const code = String(r.error ?? "");
+  if (code === "disconnected" || (code === "timeout" && !r.message)) {
+    return "NEO couldn't confirm the save. Check the saved key after reconnecting before trying again.";
+  }
+  if (["timeout", "unreachable", "not_found", "error", "rate_limited"].includes(code)) {
+    return typeof r.message === "string" && r.message ? r.message : "NEO couldn't verify the key. Try again later.";
+  }
+  return errorText(code, r.message as string | undefined);
 }
 
 /** brains_set's refusal, said for the role it was about (the core's own words when it gave some). */
@@ -140,7 +173,11 @@ export function modelOptions(provider: string, role: Role, list: ModelsResult | 
   const add = (o: ModelOption) => { if (fits(o) && !out.some((x) => x.ref === o.ref)) out.push(o); };
   for (const l of LEGACY[provider] ?? []) add({ ref: l.ref, label: l.label, sees: l.sees, tools: true, eyesOnly: !!l.eyesOnly, preview: l.preview });
   const cp = provider.startsWith("custom:") ? endpoint(d, provider) : undefined;
-  if (cp) add({ ref: cp.id, label: `${cp.model} (as saved)`, sees: cp.vision, tools: cp.tools, eyesOnly: false });
+  if (cp) {
+    const saved = list?.models.find((m) => m.id === cp.model);
+    add({ ref: cp.id, label: `${cp.model} (as saved)`, sees: cp.vision && (saved?.sees ?? true),
+      tools: cp.tools && (saved?.tools ?? true), eyesOnly: !!saved?.eyes_only });
+  }
   for (const m of list?.models ?? []) add(fromEntry(provider, m, cp));
   if (current && providerOf(current) === provider && !out.some((o) => o.ref === current)) {
     out.push({ ref: current, label: `${modelOf(current) ?? current} (now)`, sees: true, tools: true, eyesOnly: false, current: true });
@@ -152,12 +189,21 @@ function fromEntry(provider: string, m: ModelEntry, cp?: CustomEndpoint): ModelO
   return {
     ref: refFor(provider, m.id),
     label: m.label && m.label !== m.id ? m.label : m.id,
-    sees: cp ? (m.sees || cp.vision) && cp.vision : m.sees,
+    sees: m.sees && (cp?.vision ?? true),
     tools: cp ? m.tools && cp.tools : m.tools,
-    eyesOnly: false,
+    eyesOnly: !!m.eyes_only,
     tier: m.tier,
     note: m.note,
   };
+}
+
+/** Only commit a switch to a reference the role's actual menu can represent. */
+export function rolePick(provider: string, role: Role, list: ModelsResult | null, d: BrainsDetail): string | null {
+  if (!providerChoices(role, d).some((p) => p.id === provider)) return null;
+  if (list && list.provider !== provider) return null;
+  const choices = modelOptions(provider, role, list ?? undefined, null, d);
+  const wanted = list?.defaults?.[role] ?? list?.defaults?.brain;
+  return choices.find((c) => c.ref === wanted)?.ref ?? choices[0]?.ref ?? null;
 }
 
 /** The badges a brain gets: Free, Paid, On this Mac, Text only, Preview (and the list's own note). */
@@ -217,20 +263,30 @@ export function rolesChanges(form: RoleForm, d: BrainsDetail): Record<string, un
  *  and Eyes; one-step commands on Gemini only when Gemini answers quick replies. The voice isn't
  *  touched (Gemini Live stays the voice whenever there's a Gemini key). Null: the user picks a
  *  model first (OpenRouter has no default). */
-export function quickSetup(provider: string, defaults: Record<string, string> | undefined): Record<string, unknown> | null {
+export function quickSetup(provider: string, defaults: Record<string, string> | undefined, models?: ModelEntry[]): Record<string, unknown> | null {
+  const fits = (ref: string, role: Role) => {
+    if (providerOf(ref) !== provider) return false;
+    if (!models) return true;
+    const id = modelOf(ref);
+    const m = id ? models.find((item) => item.id === id) : undefined;
+    if (id) return !!m && (role === "eyes" ? m.sees : !m.eyes_only && (role !== "brain" || m.tools));
+    const alias = LEGACY[provider]?.find((entry) => entry.ref === ref);
+    return !!alias && (role === "eyes" ? alias.sees : !alias.eyesOnly);
+  };
   const brain = defaults?.brain;
-  const quick = defaults?.quick ?? brain;
-  if (!brain || !quick) return null;
+  if (!brain || !fits(brain, "brain")) return null;
+  const quick = defaults?.quick && fits(defaults.quick, "quick") ? defaults.quick : brain;
   const out: Record<string, unknown> = { brain, fast_brain: quick, light_brain: lightFor(quick) };
-  if (defaults?.eyes) out.eyes_brain = defaults.eyes;
+  if (defaults?.eyes && fits(defaults.eyes, "eyes")) out.eyes_brain = defaults.eyes;
   else if (provider !== "local" && !provider.startsWith("custom:")) out.eyes_brain = "";
   return out;
 }
 
 /** The first run with one model picked (OpenRouter, an endpoint on this Mac): it does every role it
  *  can — Brain only when it calls tools, Eyes only when it sees. */
-export function quickSetupWith(provider: string, model: { id: string; sees: boolean; tools: boolean } | null): Record<string, unknown> {
+export function quickSetupWith(provider: string, model: { id: string; sees: boolean; tools: boolean; eyes_only?: boolean } | null): Record<string, unknown> {
   const ref = provider.startsWith("custom:") && !model ? provider : refFor(provider, model?.id ?? null);
+  if (model?.eyes_only) return model.sees ? { eyes_brain: ref } : {};
   const out: Record<string, unknown> = { fast_brain: ref, light_brain: "" };
   if (!model || model.tools) out.brain = ref;
   if (model?.sees) out.eyes_brain = ref;
@@ -303,7 +359,9 @@ export function providersInUse(d: BrainsDetail | null): string[] {
   const out = new Set<string>();
   for (const f of ["brain", "fast_brain", "eyes_brain"]) {
     const p = providerOf(d.roles[f]?.ref ?? "");
-    if (p) out.add(p);
+    // A fresh install has default role names before it has credentials.
+    // Opening setup should never try to list a cloud provider's models then.
+    if (p && configured(p, d)) out.add(p);
   }
   for (const p of PROVIDERS) if (configured(p.id, d) && p.id !== "local") out.add(p.id);
   for (const cp of d.custom) if (configured(cp.id, d)) out.add(cp.id);
@@ -313,7 +371,7 @@ export function providersInUse(d: BrainsDetail | null): string[] {
 /** The "Other endpoint" form. */
 export interface EndpointForm {
   id: string | null; label: string; template: string; base_url: string; model: string;
-  tools: boolean; vision: boolean; context: number; short_tool_ids: boolean; token_param: "max_tokens" | "max_completion_tokens";
+  tools: boolean; vision: boolean; context: number; reasoning: boolean; short_tool_ids: boolean; token_param: "max_tokens" | "max_completion_tokens";
 }
 
 export function formFromTemplate(t: CatalogTemplate | undefined): EndpointForm {
@@ -326,6 +384,7 @@ export function formFromTemplate(t: CatalogTemplate | undefined): EndpointForm {
     tools: t?.tools ?? true,
     vision: t?.vision ?? false,
     context: 32768,
+    reasoning: false,
     short_tool_ids: t?.short_tool_ids ?? false,
     token_param: "max_tokens",
   };
@@ -334,7 +393,7 @@ export function formFromTemplate(t: CatalogTemplate | undefined): EndpointForm {
 export function formFromEndpoint(cp: CustomEndpoint): EndpointForm {
   return {
     id: cp.id, label: cp.label, template: cp.template, base_url: cp.base_url, model: cp.model, tools: cp.tools,
-    vision: cp.vision, context: cp.context, short_tool_ids: !!cp.short_tool_ids,
+    vision: cp.vision, context: cp.context, reasoning: !!cp.reasoning, short_tool_ids: !!cp.short_tool_ids,
     token_param: cp.token_param === "max_completion_tokens" ? "max_completion_tokens" : "max_tokens",
   };
 }
@@ -376,7 +435,7 @@ export function originOf(baseUrl: string): string | null {
 export function keyMustBeRetyped(f: EndpointForm, d: BrainsDetail | null): boolean {
   if (!f.id) return false;
   const was = endpoint(d, f.id);
-  if (!was || !d?.keys[f.id]?.set || d.keys[f.id]?.source !== "saved") return false;
+  if (!was || !hasSavedKey(d?.keys[f.id])) return false;
   const a = originOf(was.base_url), b = originOf(f.base_url);
   return !!a && !!b && a !== b && !onThisMac(f.base_url);
 }
@@ -392,6 +451,7 @@ export function endpointBody(f: EndpointForm, opts: { forProbe?: boolean } = {})
     tools: f.tools,
     vision: f.vision,
     context: f.context,
+    reasoning: f.reasoning,
     short_tool_ids: f.short_tool_ids,
     token_param: f.token_param,
   };

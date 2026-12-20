@@ -55,6 +55,7 @@ type Events = {
   problems: string[];
   state: string;
   status: WireStatus;
+  writing: boolean;
 };
 type Handler<K extends keyof Events> = (data: Events[K]) => void;
 
@@ -64,6 +65,8 @@ const ID = /^[A-Za-z0-9_.:-]{1,32}$/;
 /** How long to wait before trying again, by why the last try didn't connect. */
 const RETRY_MS: Readonly<Record<string, number>> = { closed: 1500, not_ready: 1500, no_core: 4000, no_link: 8000 };
 const TIMEOUT_MS = 30_000; // a key check is 10 s at most (keycheck.TIMEOUT_S); a save tests first
+const HELLO_MS = 8_000; // local shell + socket + first message
+const WRITES = new Set(["key_save", "key_remove", "custom_save", "custom_remove", "brains_set", "brains_restart"]);
 
 interface Pending { expect: string; done: (r: Result) => void; timer: unknown }
 
@@ -72,12 +75,15 @@ export class KeysWire {
   private readonly deps: Required<Pick<WireDeps, "url" | "later" | "cancel">> & WireDeps;
   private sock: SocketLike | null = null;
   private seq = 0;
+  private writing: string | null = null;
   private readonly pending = new Map<string, Pending>();
   private readonly handlers: { [K in keyof Events]: Set<Handler<K>> } = {
-    hello: new Set(), brains: new Set(), problems: new Set(), state: new Set(), status: new Set(),
+    hello: new Set(), brains: new Set(), problems: new Set(), state: new Set(), status: new Set(), writing: new Set(),
   };
   private retry: unknown = null;
+  private startup: unknown = null;
   private stopped = false;
+  private attempt = 0;
 
   constructor(deps: WireDeps) {
     this.deps = {
@@ -106,12 +112,16 @@ export class KeysWire {
   }
 
   start(): void {
+    if (this.sock || this.startup !== null || this.retry !== null) return;
     this.stopped = false;
+    this.setStatus("connecting");
     void this.connect();
   }
 
   stop(): void {
     this.stopped = true;
+    this.attempt++;
+    this.clearStartup();
     if (this.retry !== null) { this.deps.cancel(this.retry); this.retry = null; }
     const s = this.sock;
     this.sock = null;
@@ -120,7 +130,13 @@ export class KeysWire {
     this.setStatus("stopped");
   }
 
+  private clearStartup(): void {
+    if (this.startup !== null) this.deps.cancel(this.startup);
+    this.startup = null;
+  }
+
   private again(why: string): void {
+    this.clearStartup();
     if (this.stopped) return;
     if (this.retry !== null) this.deps.cancel(this.retry);
     this.retry = this.deps.later(() => { this.retry = null; void this.connect(); }, RETRY_MS[why] ?? RETRY_MS.closed);
@@ -128,21 +144,43 @@ export class KeysWire {
 
   private async connect(): Promise<void> {
     if (this.stopped || this.sock) return;
+    const attempt = ++this.attempt;
+    this.startup = this.deps.later(() => {
+      if (attempt !== this.attempt) return;
+      // A hung shell call or a connection that never sent hello must not leave a
+      // permanently empty settings page. A later reply belongs to the old attempt.
+      this.attempt++;
+      const stale = this.sock;
+      this.sock = null;
+      this.failAll("disconnected");
+      try { stale?.close(); } catch { /* already closed */ }
+      this.setStatus("connecting");
+      this.again("closed");
+    }, HELLO_MS);
     let ticket: string;
     let token: string;
     try {
       ticket = await this.deps.ticket();
     } catch (e) {
+      if (attempt !== this.attempt) return;
       const why = typeof e === "string" ? e : e instanceof Error ? e.message : "";
       if (why === "no_link" || why === "no_core") { this.setStatus(why); this.again(why); return; }
       if (why === "not_ready") { this.setStatus("connecting"); this.again(why); return; }
+      this.clearStartup();
       this.setStatus("forbidden"); // not NEO.app's own Brains & Keys window: nothing to ask for, ever
       return;
     }
-    if (!TICKET.test(ticket)) { this.setStatus("forbidden"); return; }
-    try { token = await this.deps.token(); } catch { this.setStatus("connecting"); this.again("not_ready"); return; }
-    if (this.stopped || this.sock) return;
-    const ws = this.deps.socket(`${this.deps.url}/?token=${encodeURIComponent(token)}&ticket=${ticket}`);
+    if (attempt !== this.attempt) return;
+    if (!TICKET.test(ticket)) { this.clearStartup(); this.setStatus("forbidden"); return; }
+    let ws: SocketLike;
+    try {
+      token = await this.deps.token();
+      if (attempt !== this.attempt || this.stopped || this.sock) return;
+      ws = this.deps.socket(`${this.deps.url}/?token=${encodeURIComponent(token)}&ticket=${ticket}`);
+    } catch {
+      if (attempt !== this.attempt) return;
+      this.setStatus("connecting"); this.again("not_ready"); return;
+    }
     this.sock = ws;
     this.setStatus("connecting");
     ws.onopen = () => { if (this.sock === ws) this.setStatus("open"); };
@@ -162,7 +200,7 @@ export class KeysWire {
     const type = typeof msg?.type === "string" ? msg.type : "";
     const data = (msg?.data && typeof msg.data === "object" ? msg.data : {}) as Record<string, unknown>;
     switch (type) {
-      case "hello": this.emit("hello", data as HelloData); return;
+      case "hello": this.clearStartup(); this.emit("hello", data as HelloData); return;
       case "brains": this.emit("brains", data as unknown as BrainsSummary); return;
       case "problems": this.emit("problems", Array.isArray(data.items) ? (data.items as string[]) : []); return;
       case "state": if (typeof data.state === "string") this.emit("state", data.state); return;
@@ -179,6 +217,10 @@ export class KeysWire {
     if (!p) return;
     this.pending.delete(id);
     this.deps.cancel(p.timer);
+    if (this.writing === id) {
+      this.writing = null;
+      this.emit("writing", false);
+    }
     p.done(r);
   }
 
@@ -192,15 +234,21 @@ export class KeysWire {
   /** Send one of the window's commands; resolves with its answer (never rejects). Not connected:
    *  {ok: false, error: "offline"} at once — nothing is kept to send later. */
   request(cmd: string, body: Record<string, unknown> = {}, timeoutMs = TIMEOUT_MS): Promise<Result> {
-    const expect = RESULT_OF[cmd];
+    const expect = Object.prototype.hasOwnProperty.call(RESULT_OF, cmd) && RESULT_OF[cmd];
     if (!expect) return Promise.resolve({ ok: false, error: "unknown" });
     const ws = this.sock;
     if (!ws || ws.readyState !== OPEN || this.status !== "open") return Promise.resolve({ ok: false, error: "offline" });
+    // Never queue a pasted key. Keep reads available while only one writer owns the store.
+    if (WRITES.has(cmd) && this.writing) return Promise.resolve({ ok: false, error: "busy" });
     const id = `r${++this.seq}`;
     if (!ID.test(id)) this.seq = 0; // (never: 2^53 requests)
     return new Promise<Result>((done) => {
       const timer = this.deps.later(() => this.finish(id, { id, ok: false, error: "timeout" }), timeoutMs);
       this.pending.set(id, { expect, done, timer });
+      if (WRITES.has(cmd)) {
+        this.writing = id;
+        this.emit("writing", true);
+      }
       try {
         ws.send(JSON.stringify({ ...body, cmd, id }));
       } catch {

@@ -22,8 +22,8 @@ import { useSongShape } from "./song/hub";
 import { cardHeight, cardWidth, settleHeight, useLensCard } from "./lens/card";
 import { LensCard } from "./lens/LensCard";
 import { SongItem, noteIcon } from "./song/SongCard";
-import { Onboarding } from "./Onboarding";
-import { isNoModelProblem, needsBrain } from "./onboard";
+import { Onboarding, useOpenKeys } from "./Onboarding";
+import { cardNote, isNoModelProblem, needsBrain } from "./onboard";
 import { KEY_TYPED, looksLikeKey } from "./keys/keyshape";
 import { awayEscFolds, escFolds, wantsAwayEsc } from "./esc";
 import "./App.css";
@@ -118,6 +118,7 @@ function Md({ text }: { text: string }) {
 }
 
 const Icon = {
+  keys: <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M15 14a6 6 0 1 0-5-5L3 16v5h5v-3h3v-3h2z" /><circle cx="16" cy="8" r="1" /></svg>,
   mic: <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></svg>,
   stop: <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>,
   send: <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5M5 12l7-7 7 7" /></svg>,
@@ -155,6 +156,10 @@ export default function App() {
   const [text, setText] = useState("");
   // Typed text that started with an API key: kept from every model (and from ↑), and said so here.
   const [keyGuard, setKeyGuard] = useState(false);
+  const { request, phase } = useOpenKeys(neo);
+  const openKeys = () => { if (request()) setKeyGuard(false); };
+  const keysNote = phase === "opened" ? null : phase === "terminal"
+    ? "Open NEO.app to reach Brains & Keys." : cardNote(phase);
   const [hover, setHover] = useState(false);
   // "Erase NEO's Memory…" from the menu bar: "ask" shows the question, "sent" waits for the
   // core to confirm (the dialog only closes once it has actually erased).
@@ -892,6 +897,7 @@ export default function App() {
   const notchStatus = !neo.connected ? "Reconnecting…" : confirming ? LABEL.confirming : layout === "docked" ? browsingLine(card?.live ?? null) : LABEL[shown];
   const headActions = (
     <div className="head-actions">
+      <button className="icon" title="Brains &amp; Keys" aria-label="Open Brains &amp; Keys" onClick={openKeys} disabled={phase === "opening"}>{Icon.keys}</button>
       <button className={"icon" + (pinned ? " on" : "")} title={pinned ? "Unpin (auto-hide when idle)" : "Pin open"} aria-label={pinned ? "Unpin" : "Pin open"} aria-pressed={pinned} onClick={() => setPinned((p) => !p)}>{Icon.pin}</button>
       <button className="icon" title="Clear transcript" aria-label="Clear transcript" onClick={neo.clear}>{Icon.broom}</button>
       <button className="icon" title="Collapse (Esc)" aria-label="Collapse" onClick={collapse}>{Icon.collapse}</button>
@@ -919,11 +925,7 @@ export default function App() {
           {neo.note && <span className="note-inline"> · {neo.note}</span>}
         </div>
       </div>
-      <div className="head-actions">
-        <button className={"icon" + (pinned ? " on" : "")} title={pinned ? "Unpin (auto-hide when idle)" : "Pin open"} aria-label={pinned ? "Unpin" : "Pin open"} aria-pressed={pinned} onClick={() => setPinned((p) => !p)}>{Icon.pin}</button>
-        <button className="icon" title="Clear transcript" aria-label="Clear transcript" onClick={neo.clear}>{Icon.broom}</button>
-        <button className="icon" title="Collapse (Esc)" aria-label="Collapse" onClick={collapse}>{Icon.collapse}</button>
-      </div>
+      {headActions}
     </header>
   ) : layout === "chat" ? (
     <header className="head" data-tauri-drag-region>
@@ -935,11 +937,7 @@ export default function App() {
         </div>
         {neo.note && <div className="note" data-tauri-drag-region aria-live="polite">{neo.note}</div>}
       </div>
-      <div className="head-actions">
-        <button className={"icon" + (pinned ? " on" : "")} title={pinned ? "Unpin (auto-hide when idle)" : "Pin open"} aria-label={pinned ? "Unpin" : "Pin open"} aria-pressed={pinned} onClick={() => setPinned((p) => !p)}>{Icon.pin}</button>
-        <button className="icon" title="Clear transcript" aria-label="Clear transcript" onClick={neo.clear}>{Icon.broom}</button>
-        <button className="icon" title="Collapse (Esc)" aria-label="Collapse" onClick={collapse}>{Icon.collapse}</button>
-      </div>
+      {headActions}
     </header>
   ) : null;
 
@@ -1065,7 +1063,7 @@ export default function App() {
             {layout === "chat" && live && bmode === "mini" && <MiniRow hub={hub} snap={live} onExpand={toggleMini} onStop={() => void hub.control("stop").then((r) => r.ok && hub.toast("Stopped. You're in control.", 2500))} />}
             {layout === "chat" && live && bmode === "popped" && <PoppedRow hub={hub} snap={live} onShow={showWindow} onBringBack={bringBack} />}
             {neo.connected && !showStrip && neo.problems.filter((p) => !(noBrain && isNoModelProblem(p))).map((p) => <div key={p} className="msg system problem" role="alert">{p}</div>)}
-            {noBrain && !showStrip && !live && visibleItems.length === 0 && <Onboarding send={neo.send} openKeys={neo.openKeys} setup={neo.setup} />}
+            {noBrain && !showStrip && !live && visibleItems.length === 0 && <Onboarding setUp={openKeys} phase={phase} setup={neo.setup} />}
             {!noBrain && visibleItems.length === 0 && !showStrip && !live && (
               <div className="empty">
                 <div className="empty-hint">Say <b>“Neo”</b>, or try one of these</div>
@@ -1075,11 +1073,11 @@ export default function App() {
               </div>
             )}
             {neo.items.map((it, idx) => renderItem(it, idx, showStrip))}
-            {noBrain && !showStrip && !live && visibleItems.length > 0 && <Onboarding tail send={neo.send} openKeys={neo.openKeys} setup={neo.setup} />}
+            {noBrain && !showStrip && !live && visibleItems.length > 0 && <Onboarding tail setUp={openKeys} phase={phase} setup={neo.setup} />}
             {keyGuard && !showStrip && (
               <div className="msg system keyguard" role="status">
                 {KEY_TYPED}{" "}
-                <button className="keyguard-open" onClick={() => { neo.send({ cmd: "open_keys" }); setKeyGuard(false); }}>Open Brains &amp; Keys</button>
+                <button className="keyguard-open" onClick={openKeys} disabled={phase === "opening"}>Open Brains &amp; Keys</button>
               </div>
             )}
             {neo.error && <div className="msg system">{neo.error}</div>}
@@ -1090,6 +1088,7 @@ export default function App() {
           <div className={"song-pip" + (camLive && !csnap.popped ? " below-cam" : "")}><SongItem hub={song} sid={songSid} mini floating /></div>
         )}
         {inNotch && !neo.connected && <div className="reconnect" role="status"><span className="reconnect-dot" aria-hidden />Reconnecting to NEO…</div>}
+        {keysNote && !(noBrain && !showStrip && !live && layout === "chat") && <div className="msg system" role="status">{keysNote}</div>}
         {composer}
         <div className="hide-btn-hint" aria-hidden />
       </div>

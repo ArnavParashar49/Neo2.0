@@ -567,6 +567,22 @@ def test_the_summon_keys_need_no_page(monkeypatch):
     assert woken == ["ui", "ui"] and "erased" not in rest and "transcript" not in rest
 
 
+def test_questions_and_approvals_reach_chat_without_a_separate_native_panel(monkeypatch):
+    from neo2.core.events import Event
+
+    async def body(srv, port, seen):
+        async with _Shell(srv, monkeypatch) as shell, _Peer(port, origin=APP) as chat:
+            srv._relay(Event("transcript", dict(text="Which file?", role="assistant", final=True)))
+            srv._relay(Event("confirm", dict(action_id="test", summary="move a file")))
+            assert (await chat.next("transcript"))["data"]["text"] == "Which file?"
+            assert (await chat.next("confirm"))["data"]["action_id"] == "test"
+            # The next native message should be the UI change, with neither prompt ahead of it.
+            srv._relay(Event("ui_host", dict(host="notch")))
+            assert await shell.read() == {"t": "ui_host", "host": "notch"}
+
+    _with_server(monkeypatch, body)
+
+
 def test_a_card_is_answered_by_its_buttons_wherever_they_are(monkeypatch):
     """`confirm` — the answer to a pending confirmation — reaches the core from NEO.app's page, from
     NEO's page in the notch, and from a host: NotchHub's native Allow / Cancel under the notch

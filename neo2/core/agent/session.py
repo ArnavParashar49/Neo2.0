@@ -15,11 +15,23 @@ import re
 import time
 import types
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from neo2.core import logger, runtime
-from neo2.core.agent import batch, camera_words, confirm, fastpath, grants, prefetch, replay, song_words
+from neo2.core.agent import (
+    batch,
+    camera_words,
+    confirm,
+    fastpath,
+    grants,
+    grounding,
+    performance,
+    prefetch,
+    replay,
+    song_words,
+)
 from neo2.core.agent.loop import AgentResult, _supersede_observations, run_agent
 from neo2.core.agent.prompt import build as build_prompt
 from neo2.core.agent.registry import (
@@ -46,7 +58,7 @@ from neo2.core.providers.history import (
     request_turns,
 )
 from neo2.core.reflex import Reflex, is_bare_stop, outcomes
-from neo2.core.reflex.schema import Decision
+from neo2.core.reflex.schema import Decision, asks_something
 
 log = logger(__name__)
 
@@ -141,6 +153,7 @@ _NO_EXTRAS: Mapping[str, Any] = types.MappingProxyType({})
 _request_extras: contextvars.ContextVar[Mapping[str, Any]] = contextvars.ContextVar("request_extras", default=_NO_EXTRAS)
 # Whose words the request is (Session.handle's origin): only the user's own start or teach a replay.
 _request_origin: contextvars.ContextVar[str] = contextvars.ContextVar("request_origin", default="")
+_request_source: contextvars.ContextVar[str] = contextvars.ContextVar("request_source", default="session")
 # What the user's chat line shows beside their words ("screen": Search Screen's area went with them).
 _request_attach: contextvars.ContextVar[str] = contextvars.ContextVar("request_attach", default="")
 # Short-lived context for one request (e.g. the answer to an ephemeral spoken check-in). It is
@@ -262,6 +275,7 @@ class Session:
     _pending_action: str = ""
     _pending_taint: list = field(default_factory=list)
     _pending_extras: dict = field(default_factory=dict)  # the asking request's tool extras
+    _pending_vision: bool = False  # Live can use the screen providers without a pinned window
     # Who asked the pending question: an agent run of this session (the answer's result goes back
     # to a model to finish the job) or a direct command (the answer's result is the reply).
     _pending_origin: Literal["agent", "direct"] = "agent"
@@ -286,6 +300,7 @@ class Session:
         self._agent_slots = asyncio.Semaphore(self.max_agent_jobs)
 
     # ---- public --------------------------------------------------------------------
+    @performance.request
     async def handle(
         self,
         text: str,
@@ -334,6 +349,7 @@ class Session:
             (_request_taint, _request_taint.set(tuple(taint))),
             (_request_extras, _request_extras.set(request_extras)),
             (_request_origin, _request_origin.set(origin)),
+            (_request_source, _request_source.set(source)),
             (_memory_ctx, _memory_ctx.set(None)),  # this request's own memory block, worked out in it
             (_request_prompt_context, _request_prompt_context.set(prompt_context.strip())),
             (_request_attach, _request_attach.set(attach if attach in ("screen",) else "")),
@@ -418,9 +434,17 @@ class Session:
         if not text:
             return Reply("", "chat")
         job = f"j{next(_job_ids)}"
+        pending = confirm.peek()
         if from_user:
             bus().new_user_turn()
             await bus().say(text, role="user", job=job, attach=_request_attach.get())
+            if is_bare_stop(text):
+                await self.cancel_all()
+                await bus().end_job(job)
+                return Reply("Okay.", "stop", job=job)
+            if confirm.peek() is not pending and answer_of(text) is not None:
+                await bus().end_job(job)
+                return Reply("", "confirm", job=job)
 
         if (p := confirm.peek()) is not None:
             if from_user:
@@ -462,7 +486,16 @@ class Session:
         hear = fastpath.song(text, origin=origin)
         if look is not None:
             camera_words.prewarm()
-        d = await self.reflex.decide(text)
+        # Explicit screen commands already have a route. Avoid waiting on a
+        # cold classifier or its cloud fallback. Keep the normal action gates.
+        screen_request = grounding.request(text) if origin == "user" and not images else None
+        if look is None and hear is None and grounding.explicit(screen_request):
+            d = Decision("agent_task", 1.0, False, 0.0, True, 1.0, source="ui_intent",
+                         reply=asks_something(text) or asks_something(screen_request.goal)
+                         or grounding.wants_result(screen_request.goal))
+        else:
+            with performance.span("classify"):
+                d = await self.reflex.decide(text)
         await bus().publish("reflex", job=job, **d.__dict__)
         if look is not None and d.needs_screen and camera_words.pointing_only(text) and not _camera_on():
             # A bare "what is this?" / "ye kya hai" (no hand, no "me", no object named) that Laya
@@ -515,6 +548,12 @@ class Session:
             or any(name in _MODEL_CANT for name, _ in steps)
         ):
             return await self._quick(text, d, steps, job=job, origin=origin)
+        if screen_request:
+            from neo2.core.tools.routines import is_setup_request
+
+            if not is_setup_request(text) and not wants_context(text):
+                d = replace(d, intent="agent_task", needs_screen=True, tool="", tool_p=0.0)
+                return await self._agent(text, d, None, job)
         # The by-utterance lane: the user's own words point at a control ("start wala button dabao",
         # "click the new game button") and a tool that grounds them itself takes the whole request —
         # no model filling in a label. Only the user's words to NEO.app (registry.utterance_lane).
@@ -579,6 +618,7 @@ class Session:
 
         return await self._agent(text, d, images, job)
 
+    @performance.request
     async def command(self, text: str, steps: list[tuple[str, dict]]) -> Reply:
         """Run a command the fast paths fully cover — no model, no reflex round-trip (the voice
         layer calls this the moment the user finishes a sentence). Anything that fails is handed
@@ -600,9 +640,10 @@ class Session:
                 retry_words.mark("other")
         return await self._quick(text, d, steps, job=job, origin="user")
 
-    async def cancel_all(self) -> int:
+    async def cancel_all(self, *, record_stop: bool = True) -> int:
         """Stop every running job (the user said stop) and drop any unanswered question."""
-        outcomes.stop()  # right after NEO answered, a stop says the answer was wrong
+        if record_stop:  # a backend that knows playback timing records its own stop
+            outcomes.stop()
         camera_words.forget()  # a stop ends the camera's follow-up window ("and now?" asks afresh)
         song_words.clear_retry()  # …and a missed song's "try again"
         _camera_off("stopped")  # …and turns the camera off now, not when its window runs out
@@ -610,11 +651,14 @@ class Session:
         replay.forget_last()  # …and a flow it just learned or replayed isn't one to repeat
         n = 0
         for t in list(self.jobs.values()):
-            if not t.done():
+            if t is not asyncio.current_task() and not t.done() and not t.cancelling():
                 t.cancel()
                 n += 1
-        if (p := confirm.peek()) is not None:
-            grants.end(self._pending_task or p.task)
+        p = confirm.peek()
+        if p is not None or self._pending_action:
+            grants.end(self._pending_task)
+            if p is not None and p.task != self._pending_task:
+                grants.end(p.task)
             confirm.cancel("stopped")
             self._drop_pending()
             await self._clear_confirming()
@@ -699,27 +743,53 @@ class Session:
         action_ok: list[bool] = []
         # One request, one taint: a page one step read counts for the next step and for the caller.
         taint = list(_request_taint.get())
+
+        async def invoke(tool: str, args: dict) -> ToolOutput:
+            await bus().tool_start(tool, args, job=job)
+            tool_extras = dict(_request_extras.get())
+            if tool == fastpath.SONG_TOOL and args.get("_retry") is True:
+                # The song lane checked the user's retry after a miss (fastpath.song); the tool
+                # checks it again and uses it up. Only the song tool ever gets this marker.
+                tool_extras["song_retry"] = True
+            ctx = ToolContext(user_text=text, taint=taint, origin=origin, extras=tool_extras)
+            phase = ("launch" if tool in {"open_app", "open_url", "activate_app"} else
+                     "input" if tool in {"click", "type_text", "ax_press", "ax_set_value", "scroll",
+                                         "click_text", "hotkey", "menu_command", "drag"} else None)
+            with performance.span(phase) if phase else nullcontext():
+                out = await registry().invoke(tool, args, ctx)
+            await bus().tool_end(tool, out.ok, out.text, job=job)
+            outcomes.step(job, tool, out.ok, halt=out.halt)
+            return out
+
+        # Only independent, read-only local/forecast questions may overlap. In particular,
+        # parallel_safe by itself also includes actions like volume. Preserve spoken order.
+        reads = {"clock", "weather", "apps_running", "quality_report"}
+        together = (
+            getattr(settings(), "_realtime_preview", False) and origin == "user" and 2 <= len(steps) <= 4
+            and not re.search(r"\b(then|after|before|next)\b", text, re.I)
+            and all(name in reads and (item := registry().get(name)) and item.parallel_safe
+                    and not item.untrusted and not item.early for name, _ in steps)
+        )
+        results = None
+        if together:
+            await early().settled()
+            results = await asyncio.gather(*(invoke(name, args) for name, args in steps))
         for i, (tool, args) in enumerate(steps):
             t = registry().get(tool)
-            async with early()._lock:  # an early run still in flight finishes — and leaves its claim — first
-                pass
+            await early().settled()
             done = early().claim(tool, args)
             if done is not None:
                 out = ToolOutput(done)  # the early actor already did this while the user was speaking
                 outcomes.step(job, tool, True)
             else:
-                if prev in _APP_TOOLS and tool not in _APP_TOOLS:
+                if (tool == "open_url" and prev == "open_app" and origin == "user"
+                        and getattr(settings(), "_realtime_preview", False)):
+                    # Respect the immediately preceding browser launch. open_url
+                    # checks the installed app's URL handling before using it.
+                    args = {"browser": steps[i - 1][1].get("target", ""), **args}
+                elif prev in _APP_TOOLS and tool not in _APP_TOOLS:
                     await settle.app_ready(typing=tool in settle.TYPING)  # (the app just opened: ready, not 0.8 s)
-                await bus().tool_start(tool, args, job=job)
-                tool_extras = dict(_request_extras.get())
-                if tool == fastpath.SONG_TOOL and args.get("_retry") is True:
-                    # The song lane checked the user's retry after a miss (fastpath.song); the tool
-                    # checks it again and uses it up. Only the song tool ever gets this marker.
-                    tool_extras["song_retry"] = True
-                ctx = ToolContext(user_text=text, taint=taint, origin=origin, extras=tool_extras)
-                out = await registry().invoke(tool, args, ctx)
-                await bus().tool_end(tool, out.ok, out.text, job=job)
-                outcomes.step(job, tool, out.ok, halt=out.halt)
+                out = results[i] if results is not None else await invoke(tool, args)
                 # e.g. weather for "the forecast for Q3 sales": the agent can do better. Never NEO's
                 # own question to the user: that is the user's to answer, not a model's.
                 if not out.ok and not out.halt and tool not in _SAID_AS_IS:
@@ -747,6 +817,8 @@ class Session:
             needs_user = out.text.startswith(("NEEDS_", "Error"))
             if needs_user or voiced(out, bool(t and t.quiet)):
                 spoken.append(len(outs) - 1)
+            if out.halt:
+                break  # the remaining steps must not run past a request for user input
 
         def said(fenced: bool) -> str:
             """The reply; with ``fenced``, what an untrusted source said stays marked as its own."""
@@ -880,7 +952,7 @@ class Session:
         task = grants.new_task()
         reply: Reply | None = None
         try:
-            with grants.task(task):
+            with grants.task(task), batch.commands(text, from_user=_request_origin.get() == "user"):
                 reply = await self._agent_task(
                     text, d, images, job, only=only, done_note=done_note, hint=hint, also=also, game=game
                 )
@@ -910,7 +982,8 @@ class Session:
             # (a cold round trip is ~0.9 s). Nothing without a key; never waits, never raises.
             from neo2.core.providers.cerebras_hooks import prewarm_soon
 
-            prewarm_soon()
+            if not (grounding.enabled() and (grounding.named(text) or (d and d.source == "ui_intent"))):
+                prewarm_soon()
             purpose = "vision"
         elif only or (d and d.intent == "quick_action"):
             purpose = "light"  # one simple action the regex fast path didn't cover
@@ -935,52 +1008,62 @@ class Session:
         self.jobs[job] = asyncio.current_task()  # type: ignore[assignment]
         try:
             async with self._agent_slots:
-                # NEO's first look at the screen (neo2.core.agent.prefetch), read while this request is routed
-                first_look = prefetch.start(
-                    text, d, only=only, game=game, images=images, sees=prefetch.sees(chain)
-                )
-                await self._recall(text)  # (while the first look is read)
-                playbook_ctx = await asyncio.to_thread(self._playbooks_for, text) if _playbooks_on() else ""
-                if only:  # the reflex chose: that tool's schema and nothing else to get lost in
-                    from neo2.core.agent.toolselect import MORE_TOOLS
+                visible = (grounding.request(text, needs_screen=True) if needs_screen and not (images or game or only or done_note)
+                           and _request_origin.get() == "user" else None)
+                if visible:
+                    from neo2.core.agent import screen_task
 
-                    tools = [registry().get(n).spec() for n in only if registry().get(n)] + [MORE_TOOLS]
+                    snapshot = []
+                    ctx = ToolContext(user_text=text, taint=list(_request_taint.get()), extras=dict(_request_extras.get()))
+                    res = await screen_task.run(visible, ctx, chain, job, goal=_with_conversation(text))
                 else:
-                    tools = await asyncio.to_thread(self._tools_for, text, needs_screen, playbook_ctx, also)
-                # A run on the screen gets the lean screen prompt: guidance for its own tools only.
-                screen = needs_screen or any(
-                    (t := registry().get(sp.name)) is not None and t.category == _SCREEN_CATEGORY for sp in tools
-                )
-                # How hard each step thinks (neo2.core.providers.effort): where the run starts — today's
-                # level unless settings.screen_effort says otherwise for a screen task — then one up
-                # after a miss, back down after an action that worked.
-                from neo2.core.agent.toolselect import SCREEN
-                from neo2.core.providers.effort import Effort, start_level
+                    # NEO's first look at the screen (neo2.core.agent.prefetch), read while this request is routed
+                    first_look = prefetch.start(
+                        text, d, only=only, game=game, images=images, sees=prefetch.sees(chain)
+                    )
+                    await self._recall(text)  # (while the first look is read)
+                    playbook_ctx = await asyncio.to_thread(self._playbooks_for, text) if _playbooks_on() else ""
+                    if only:  # the reflex chose: that tool's schema and nothing else to get lost in
+                        from neo2.core.agent.toolselect import MORE_TOOLS
 
-                on_screen = screen or purpose == "vision" or any(t.name in SCREEN for t in tools)
-                chain.effort = Effort(start_level(d, screen=on_screen, light=purpose == "light"))
-                snapshot = self._trimmed()
-                ctx = ToolContext(user_text=text, taint=list(_request_taint.get()), extras=dict(_request_extras.get()))
-                goal, goal_images = _with_conversation(text), images
-                if (look := await prefetch.collect(first_look, tools)) is not None:
-                    goal, goal_images = look.attach(goal, goal_images, ctx)  # fenced, and tainting as ax_tree would
-                res = await run_agent(
-                    goal,
-                    provider=chain,
-                    system=self._system(
-                        playbook_ctx + hint + _already_done_note() + done_note,
-                        screen_tools=[sp.name for sp in tools] if screen else None,
-                    ),
-                    tools=tools,
-                    history=snapshot,
-                    ctx=ctx,
-                    effort=chain.effort.start,
-                    images=goal_images,
-                    job=job,
-                    # a command nobody waits to hear about may end on the model's own words once NEO
-                    # verified its last actions (only when several actions per reply are invited)
-                    finish_verified=batch.enabled() and d is not None and not d.reply and d.intent != "chat",
-                )
+                        tools = [registry().get(n).spec() for n in only if registry().get(n)] + [MORE_TOOLS]
+                    else:
+                        tools = await asyncio.to_thread(self._tools_for, text, needs_screen, playbook_ctx, also)
+                    # A run on the screen gets the lean screen prompt: guidance for its own tools only.
+                    screen = needs_screen or any(
+                        (t := registry().get(sp.name)) is not None and t.category == _SCREEN_CATEGORY for sp in tools
+                    )
+                    # How hard each step thinks (neo2.core.providers.effort): where the run starts — today's
+                    # level unless settings.screen_effort says otherwise for a screen task — then one up
+                    # after a miss, back down after an action that worked.
+                    from neo2.core.agent.toolselect import SCREEN
+                    from neo2.core.providers.effort import Effort, start_level
+
+                    on_screen = screen or purpose == "vision" or any(t.name in SCREEN for t in tools)
+                    knob = batch.effort_override() if on_screen else None
+                    chain.effort = Effort(start_level(d, screen=on_screen, light=purpose == "light", knob=knob))
+                    snapshot = self._trimmed()
+                    ctx = ToolContext(user_text=text, taint=list(_request_taint.get()), extras=dict(_request_extras.get()))
+                    goal, goal_images = _with_conversation(text), images
+                    if (look := await prefetch.collect(first_look, tools)) is not None:
+                        goal, goal_images = look.attach(goal, goal_images, ctx)  # fenced, and tainting as ax_tree would
+                    res = await run_agent(
+                        goal,
+                        provider=chain,
+                        system=self._system(
+                            playbook_ctx + hint + _already_done_note() + done_note,
+                            screen_tools=[sp.name for sp in tools] if screen else None,
+                        ),
+                        tools=tools,
+                        history=snapshot,
+                        ctx=ctx,
+                        effort=chain.effort.start,
+                        images=goal_images,
+                        job=job,
+                        # a command nobody waits to hear about may end on the model's own words once NEO
+                        # verified its last actions (only when several actions per reply are invited)
+                        finish_verified=batch.enabled() and d is not None and not d.reply and d.intent != "chat",
+                    )
                 outcomes.brain(job, getattr(chain, "last_used", ""))
         except asyncio.CancelledError:
             if app_at is not None:
@@ -1001,7 +1084,10 @@ class Session:
         prefetch.forget(res.messages[len(snapshot) :])  # the first look was for this run only
         await self._remember(*res.messages[len(snapshot) :])  # only this job's new turns
         _learn_from(job, res)
-        if res.stopped == "needs_confirm" and self._stage_pending(res, ctx.taint, text):
+        if res.stopped == "needs_confirm" and self._stage_pending(
+            res, ctx.taint, text, ctx.extras,
+            vision=purpose == "vision" and bool(getattr(settings(), "_realtime_preview", False)),
+        ):
             q = self._with_scope_hint(res.question)
             await bus().say(q, final=True, job=job)
             return Reply(q, "confirm", d, res, job=job, taint=tuple(ctx.taint))
@@ -1095,15 +1181,19 @@ class Session:
         taint: list[str] | None = None,
         request: str = "",
         extras: Mapping[str, Any] | None = None,
+        *,
+        vision: bool = False,
     ) -> bool:
         """Remember exactly which staged action the agent's question refers to, and for which
         request."""
         p = confirm.peek()
         if not p or (res.pending_action and p.action_id != res.pending_action):
-            confirm.cancel("stale")
-            self._drop_pending()
+            # A concurrent job may already have posted its own question.
+            if self._pending_action and self._pending_action == res.pending_action:
+                grants.end(self._pending_task)
+                self._drop_pending()
             return False
-        self._adopt(p, taint or [], "agent", request, extras)
+        self._adopt(p, taint or [], "agent", request, extras, vision=vision)
         return True
 
     def _adopt(
@@ -1113,6 +1203,8 @@ class Session:
         origin: Literal["agent", "direct"],
         request: str = "",
         extras: Mapping[str, Any] | None = None,
+        *,
+        vision: bool = False,
     ) -> None:
         """The question the user now hears is this staged action, asked by `origin` for `request`.
         `extras`: the asking request's tool extras (default: this request's), for the run that
@@ -1121,6 +1213,7 @@ class Session:
         self._pending_taint, self._pending_origin = list(taint), origin
         self._pending_request, self._pending_task = request, p.task
         self._pending_extras = dict(extras if extras is not None else _request_extras.get())
+        self._pending_vision = vision
         t = asyncio.create_task(self._expire_confirm(p.action_id))
         self._expiries.add(t)  # kept, so whoever closes the session can stop it
         t.add_done_callback(self._expiries.discard)
@@ -1129,6 +1222,7 @@ class Session:
         self._pending_tool, self._pending_args, self._pending_action = "", {}, ""
         self._pending_taint, self._pending_origin, self._pending_extras = [], "agent", {}
         self._pending_request, self._pending_task = "", ""
+        self._pending_vision = False
 
     def _with_scope_hint(self, question: str) -> str:
         """The second card of the same kind in one task says how to stop the questions: a yes
@@ -1174,11 +1268,42 @@ class Session:
         the rest of this task (neo2.core.agent.grants). Returns None when there is nothing (any more)
         to answer. `via`: who answered, through which channel (an embedding host's approval
         route) — audited with the decision."""
-        async with self._answer_lock:  # a spoken "yes" and a click on the card can't both run it
+        # A continuation is a real job again. Keep it stoppable while waiting for the
+        # gate, during the approved action, and throughout the resumed agent run.
+        job = job or f"j{next(_job_ids)}"
+        expected = confirm.peek()
+        if not isinstance(yes, bool) or expected is None or (action_id and expected.action_id != action_id):
+            await bus().end_job(job)
+            return None
+        running = asyncio.current_task()
+        if running is not None:
+            self.jobs[job] = running
+        try:
+            return await self._answer_pending(
+                expected, yes, action_id, job, text, scope,
+                via if via is not None else {"channel": _request_source.get()},
+            )
+        except asyncio.CancelledError:
+            grants.end(expected.task)
+            if confirm.peek() is expected:
+                confirm.cancel("stopped")
+            if self._pending_action == expected.action_id:
+                self._drop_pending()
+                await self._clear_confirming()
+            await bus().say("Stopped.", final=True, job=job)
+            await bus().end_job(job)
+            raise
+        finally:
+            self.jobs.pop(job, None)
+
+    async def _answer_pending(
+        self, expected: confirm.Pending, yes: bool, action_id: str, job: str, text: str,
+        scope: Literal["once", "task"] | None, via: dict[str, Any],
+    ) -> Reply | None:
+        async with self._answer_lock:  # two answers may never spill over to a new question
             _mark_job()
-            job = job or f"j{next(_job_ids)}"
             p = confirm.peek()
-            if p is None or (action_id and p.action_id != action_id):
+            if p is not expected:
                 await bus().end_job(job)
                 return None
             if not yes:
@@ -1207,15 +1332,56 @@ class Session:
             taint = list(self._pending_taint) if staged_here else []
             extras = dict(self._pending_extras) if staged_here else dict(_request_extras.get())
             request = self._pending_request if staged_here else ""
+            screen_window = extras.get(grounding.RESUME) if ours else None
+            approval = ToolContext(user_text=text or "yes", taint=list(taint), origin="approval", extras=dict(extras))
+            # Provider choice is separate from permission to use a pinned window.
+            # A Live-relayed screen task must not lose its available models on "yes".
+            vision = ours and (self._pending_vision or bool(screen_window))
+            if screen_window:
+                from neo2.core.agent import screen_task
+
+                with screen_task.background.using(extras.get(screen_task.background.SAVED)):
+                    unchanged = await asyncio.to_thread(screen_task._front) == screen_window
+                    # The window can stay put while its contents are recycled.
+                    # Never retarget the approved action at a replacement control.
+                    if unchanged and p.tool in {"ax_press", "ax_set_value", "click"}:
+                        if eid := p.params.get("id"):
+                            element = screen_task.ax.get(str(eid))
+                            unchanged = element is not None and await asyncio.to_thread(
+                                screen_task._valid, screen_window, element, p.tool != "click",
+                            )
+                        else:
+                            unchanged = p.tool == "click" and await asyncio.to_thread(
+                                screen_task._pixel, screen_window, p.params, approval, p.tool, "",
+                            )
+                if confirm.peek() is not p:
+                    if self._pending_action == p.action_id:
+                        grants.end(p.task)
+                        self._drop_pending()
+                        await self._clear_confirming()
+                    await bus().end_job(job)
+                    return None
+                if not unchanged:
+                    grants.end(p.task)
+                    confirm.cancel("stale", via=via)
+                    self._drop_pending()
+                    await self._clear_confirming()
+                    await bus().say(screen_task._MOVED, final=True, job=job)
+                    await bus().end_job(job)
+                    return Reply(screen_task._MOVED, "confirm", job=job)
             tool, args, aid, task = p.tool, dict(p.params), p.action_id, p.task
-            if (scope or scope_of(text)) == "task":
-                grants.grant(task, tool, p.target, aid)  # nothing when the card can't be answered that way
+            for_task = staged_here and task == self._pending_task and (scope or scope_of(text)) == "task"
             self._drop_pending()
             await self._clear_confirming()
             await bus().set_state(NeoState.WORKING, job=job)
             await bus().tool_start(tool, args, job=job)
-            approval = ToolContext(user_text=text or "yes", taint=list(taint), origin="approval", extras=dict(extras))
-            with grants.task(task), confirm.approved(aid, via=via):
+            if confirm.peek() is not p:
+                grants.end(task)
+                await bus().tool_end(tool, False, "The question changed.", job=job)
+                await bus().end_job(job)
+                return None
+            target = screen_task.background.using(extras.get(screen_task.background.SAVED)) if screen_window else nullcontext()
+            with grants.task(task), confirm.approved(aid, via=via, for_task=for_task), target:
                 out = await registry().invoke(tool, args, approval)
             await bus().tool_end(tool, out.ok, out.text, job=job)
             # The approved call may stage a new card ("<App> couldn't open Priya's chat. Send it
@@ -1229,7 +1395,7 @@ class Session:
             if restaged is not None:
                 if episode:
                     outcomes.step(episode, tool, out.ok, halt=True)
-                self._adopt(restaged, taint, "agent" if ours else "direct", request, extras)
+                self._adopt(restaged, taint, "agent" if ours else "direct", request, extras, vision=vision)
                 # Worded as its owner asks: an agent's question the way the agent loop words it.
                 q = self._with_scope_hint(f"{restaged.summary} — Should I go ahead?") if ours else out.text
                 await bus().set_state(NeoState.CONFIRMING, job=job)
@@ -1254,15 +1420,21 @@ class Session:
         )
         snapshot = self._trimmed(continuing=request)
         ctx = ToolContext(user_text=text or "yes", taint=taint, extras=dict(extras))
-        chain = brain("agent")
+        chain = brain("vision" if vision else "agent")
         # (an answer may come outside any request — the card's button: its memory block is its own)
         memory_token = _memory_ctx.set(None) if _memory_ctx.get() is None else None
         try:
             await self._recall(request or text)
             with grants.task(task):  # the same task goes on: its grants and notes still hold
-                res = await run_agent(
-                    follow, provider=chain, system=self._system(), history=snapshot, ctx=ctx, effort="medium", job=job
-                )
+                if screen_window:
+                    snapshot = []
+                    ctx.user_text = request
+                    pending_goal = f"{request}\n{follow}"
+                    res = await screen_task.run(grounding.Task(pending_goal), ctx, chain, job)
+                else:
+                    res = await run_agent(
+                        follow, provider=chain, system=self._system(), history=snapshot, ctx=ctx, effort="medium", job=job
+                    )
         except BaseException as e:
             grants.end(task)
             if isinstance(e, asyncio.CancelledError) and episode:
@@ -1274,7 +1446,9 @@ class Session:
         await self._remember(*res.messages[len(snapshot) :])
         if episode:  # how the job the user said yes to actually ended (maybe at another question)
             _learn_from(episode, res)
-        if res.stopped == "needs_confirm" and self._stage_pending(res, ctx.taint, request, extras):
+        if res.stopped == "needs_confirm" and self._stage_pending(
+            res, ctx.taint, request, ctx.extras, vision=vision,
+        ):
             q = self._with_scope_hint(res.question)
             await bus().say(q, final=True, job=job)
             return Reply(
@@ -1298,7 +1472,8 @@ class Session:
         await asyncio.sleep(confirm.ttl_s())
         if self._pending_action == action_id:
             grants.end(self._pending_task)
-            confirm.cancel("expired")
+            if (p := confirm.peek()) is not None and p.action_id == action_id:
+                confirm.cancel("expired")
             self._drop_pending()
             await bus().note("No answer — I didn't do it.")
             await self._clear_confirming()

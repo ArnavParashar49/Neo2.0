@@ -297,23 +297,22 @@ class LensLive:
             self._freeze(ticket, msg.get("display"), str(msg.get("via") or ""))
         elif kind == "lens_commit":
             self._commit(ticket)
-        elif kind == "lens_closed":
-            if ticket == self.ticket:
-                why = str(msg.get("why") or "")
-                why = why if why in WHYS else "closed"
-                card = self._card
-                shown = card is not None and card.ticket == ticket and card.state == "shown"
-                if shown and why == "notch":
-                    # Handed to the notch: the overlay's things go, the area stays with the card —
-                    # nothing the overlay does any more can end it.
-                    self._release_overlay(why)
-                else:
-                    if shown:
-                        # Closed some other way (Esc, the pill's ×, a right-click just before NotchHub's
-                        # answer reached it): the user left — the card goes too, and never opens by
-                        # itself after. (One only offered goes with the overlay: _drop.)
-                        self._close_card(why if why in CARD_WHYS else "done")
-                    self._drop(why)
+        elif kind == "lens_closed" and ticket == self.ticket:
+            why = str(msg.get("why") or "")
+            why = why if why in WHYS else "closed"
+            card = self._card
+            shown = card is not None and card.ticket == ticket and card.state == "shown"
+            if shown and why == "notch":
+                # Handed to the notch: the overlay's things go, the area stays with the card —
+                # nothing the overlay does any more can end it.
+                self._release_overlay(why)
+            else:
+                if shown:
+                    # Closed some other way (Esc, the pill's ×, a right-click just before NotchHub's
+                    # answer reached it): the user left — the card goes too, and never opens by
+                    # itself after. (One only offered goes with the overlay: _drop.)
+                    self._close_card(why if why in CARD_WHYS else "done")
+                self._drop(why)
 
     def _freeze(self, ticket: str, raw: Any, via: str) -> None:
         sp = capture.spot(raw)
@@ -1185,9 +1184,8 @@ class LensLive:
         try:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(asyncio.shield(lt), ASK_AFTER_S)
-            if lt.done():
-                if not self._local_done(a, lt, live):
-                    return
+            if lt.done() and not self._local_done(a, lt, live):
+                return
             if bool(settings().lens_ask) or bool(a.question):
                 at = asyncio.ensure_future(self._answer(a, text=a.found.text if a.found else ""))
             else:

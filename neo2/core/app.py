@@ -16,8 +16,8 @@ from neo2.core.agent.session import Session, answer_of
 from neo2.core.config import set_ui_host, set_wake_word, set_wellbeing_checkins, settings
 from neo2.core.events import NeoState, bus
 from neo2.core.memory.store import store
-from neo2.core.reflex import warmup
-from neo2.core.server.ws import UIServer
+from neo2.core.reflex import is_bare_stop, warmup
+from neo2.core.server.ws import UIServer, command_client
 from neo2.core.tools import load_all
 
 
@@ -174,6 +174,16 @@ class App:
         if timely and context is not None:
             await self.handle_text(text, source="voice", prompt_context=context[1], checkin=True)
         else:
+            from neo2.core.agent import command_text, confirm, grounding
+
+            if grounding.enabled() and settings().fast_paths and not confirm.peek():
+                from neo2.core.tools import routines
+
+                if not routines.is_setup_request(text) and not routines.match(text):
+                    if command_text.incomplete_address(text):
+                        await bus().say(command_text.ASK_ADDRESS)
+                        return
+                    text = command_text.prepare(text)
             await self.handle_text(text, source="voice")
 
     async def erase(self) -> dict[str, int]:
@@ -219,22 +229,25 @@ class App:
 
     async def decline(self, action_id: str) -> None:
         """The user took NEO's browser over while it waited for their OK: that's a no."""
-        await self.answer(False, action_id=action_id, said="no")
+        await self.answer(False, action_id=action_id, said="no", channel="browser")
 
     def cancel_current(self) -> bool:
         """Stop everything in flight (the stop button / "stop")."""
         n = 0
-        for t in list(self._tasks):
-            if not t.done():
+        for t in self._tasks.union(self.session.jobs.values()):
+            if t is not asyncio.current_task() and not t.done() and not t.cancelling():
                 t.cancel()
                 n += 1
         return n > 0
 
-    async def answer(self, yes: bool, *, action_id: str = "", said: str = "", scope: str = "") -> None:
+    async def answer(
+        self, yes: bool, *, action_id: str = "", said: str = "", scope: str = "", channel: str = "card"
+    ) -> None:
         """The user answered NEO's pending question (the card's buttons, or a typed yes/no).
         `scope` "task": the card's "yes for this task" (typed or said, the words carry it)."""
         reply = await self.session.answer(
-            yes, action_id=action_id, text=said or ("yes" if yes else "no"), scope="task" if scope == "task" else None
+            yes, action_id=action_id, text=said or ("yes" if yes else "no"), scope="task" if scope == "task" else None,
+            via={"channel": channel, "client": command_client.get()},
         )
         if reply is None:
             await bus().note("That question had already expired — nothing was done.")
@@ -253,16 +266,20 @@ class App:
 
     async def on_command(self, cmd: dict[str, Any]) -> None:
         kind = cmd.get("cmd")
+        if kind == "text" and is_bare_stop(str(cmd.get("text", "")).strip()):
+            kind = "stop"  # neither model routing nor a pending card may delay a stop
         if kind == "text":
             text = str(cmd.get("text", ""))
+            pending = confirm.peek()
             if await self._key_guard(text):
                 return  # (before Gemini Live too: it would be sent to Google)
-            if confirm.peek() is not None and (ans := answer_of(text)) is not None:
+            if pending is not None and (ans := answer_of(text)) is not None:
                 await bus().say(text, role="user")
                 from neo2.core.memory import journal
 
                 journal.log_turn("user", text, route="confirm", source="typed")
-                await self.answer(ans, said=text)  # typed straight to the question, in any voice mode
+                if confirm.peek() is pending:
+                    await self.answer(ans, said=text, channel="typed")
             elif self.voice and getattr(self.voice, "handles_text", False):
                 from neo2.core.tools.browser_live import live
 
@@ -273,11 +290,11 @@ class App:
         elif kind == "confirm":
             # The card's buttons carry the id of the exact action they show: a stale card (or a
             # client that doesn't know the id) can't approve whatever happens to be pending now.
-            action_id = str(cmd.get("action_id") or "")
-            if not action_id:
+            action_id, yes = cmd.get("action_id"), cmd.get("yes")
+            if not isinstance(action_id, str) or not action_id or not isinstance(yes, bool):
                 await bus().note("Couldn't tell which question that answer was for — nothing was done.")
                 return
-            await self.answer(bool(cmd.get("yes")), action_id=action_id, scope=str(cmd.get("scope") or ""))
+            await self.answer(yes, action_id=action_id, scope=str(cmd.get("scope") or ""))
         elif kind == "forget_all":
             # From the overlay's own "Erase everything?" confirmation, or `neo2 --forget-all`
             # while NEO runs — never a model's tool.
@@ -287,15 +304,12 @@ class App:
         elif kind == "stop":
             from neo2.core.tools.browser_live import live
 
+            self.cancel_current()  # cancel before yielding to any other backend
             live.user_stopped()  # the page NEO was on stays, and it's the user's now
+            await self.session.cancel_all(record_stop=self.voice is None)
             if self.voice:
                 await self.voice.interrupt()  # tells Laya's outcome ledger, knowing how long NEO spoke
-            else:
-                from neo2.core.reflex import outcomes
-
-                outcomes.stop()  # right after NEO answered, a stop says the answer was wrong
-            if not self.cancel_current():
-                await bus().set_state(NeoState.IDLE)
+            await bus().set_state(NeoState.IDLE)
         elif kind == "ptt":
             if self.voice:
                 await self.voice.push_to_talk(bool(cmd.get("on")))
@@ -560,7 +574,12 @@ async def run() -> None:
     log_to_stdout()
     app_socket = shell_link.inherited()  # NEO.app's shell, if it started us: claimed before any child starts
     s = settings()
-    from neo2.core.permissions import request_missing
+    from neo2.core.permissions import in_preview, realtime_shell, request_missing
+
+    if app_socket is not None and realtime_shell(opt_in=s.realtime):
+        s.activate_preview()
+        print(f"[desktop] realtime={s._realtime_preview} speech_ms={s.speech_end_ms} "
+              f"default_effort={s.screen_effort} default_batching={s.batch_actions}")
 
     # Signals first: quitting NEO during a first-run download must still shut down cleanly.
     stop = asyncio.Event()
@@ -571,8 +590,15 @@ async def run() -> None:
         asyncio.create_task(_exit_with_parent(stop))
 
     if missing := request_missing():
-        print(f"[neo] missing: {', '.join(missing)} — allow NEO in System Settings → Privacy & Security (NEO's menu has shortcuts)")
+        who = "NEO Preview" if in_preview() else "NEO"
+        print(f"[neo] missing: {', '.join(missing)} — allow {who} in System Settings → Privacy & Security (NEO's menu has shortcuts)")
     load_all()
+    if app_socket is not None and sys.platform == "darwin":
+        from neo2.core.tools.computer import ax, cursor
+
+        ax.prepare_hit_testing()
+        if s._realtime_preview:
+            cursor.start()
     app = App()
     from neo2.core.tools.browser_live import live
 
@@ -673,6 +699,12 @@ async def run() -> None:
 
         prefetch.register_warmer(ocr.warm)
     asyncio.create_task(_memory_loop(app, _idle))
+    observer = None
+    if s._realtime_preview and s.preview_screen and s.context_capture and s.prefetch_look:
+        from neo2.core.tools.computer.awareness import ActiveWindow
+
+        observer = ActiveWindow()
+        observer.start(bus())
     bus().subscribe(_log_activity)
     print(
         "NEO is running. Say 'Neo', or type in the overlay."
@@ -680,6 +712,8 @@ async def run() -> None:
         else "NEO is running. Summon it with its keys, or type in the overlay."
     )
     await stop.wait()
+    if observer is not None:
+        await observer.close()
     if app.wellbeing is not None:
         await asyncio.to_thread(app.wellbeing.close)
     # Everything below must finish well inside NEO.app's grace period (it SIGKILLs after 12 s).
@@ -703,6 +737,8 @@ async def run() -> None:
             await asyncio.wait_for(render.shutdown(), 2)
     except Exception as e:  # noqa: BLE001
         print(f"[neo] browser shutdown skipped: {str(e)[:80]}")
+    if app_socket is not None and sys.platform == "darwin" and s._realtime_preview:
+        cursor.stop()
     # A short best effort at the open conversation's summary; one that doesn't make it is
     # written at the next start (neo2.core.memory.summarize.catch_up).
     try:

@@ -40,14 +40,18 @@ def problems() -> list[str]:
     except Exception:  # noqa: BLE001
         pass
     try:
-        from neo2.core.permissions import missing
+        from neo2.core.permissions import in_preview, missing, preview_ax_help
 
         gaps = missing()
-        if "Accessibility" in gaps:
+        if "Accessibility" in gaps and in_preview():
+            out.append(preview_ax_help())
+        elif "Accessibility" in gaps:
             out.append(
                 "NEO can't click or type in other apps until you allow Accessibility (System Settings → "
                 "Privacy & Security → Accessibility)."
             )
+        elif "Input events" in gaps and in_preview():
+            out.append("Reopen NEO Preview to refresh its permission to click and type.")
         elif "Input events" in gaps:
             out.append(
                 "macOS isn't letting NEO send clicks or keystrokes — in System Settings → Privacy & Security → "

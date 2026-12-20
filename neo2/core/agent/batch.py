@@ -31,6 +31,9 @@ reads results: it never acts, and never lets an action past a gate — each call
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
+import re
 from collections.abc import Collection, Sequence
 from typing import Any
 
@@ -207,9 +210,42 @@ def _setting(name: str, app_default: Any, library_default: Any) -> Any:
     return library_default if runtime.library_bound() else app_default
 
 
+# The live comparison found no benefit from lower effort and batching for
+# open-ended goals. Scope these defaults to explicit sequences of actions.
+_sequence = contextvars.ContextVar("preview_sequence", default=False)
+_ACTION = re.compile(
+    r"^(?:please\s+)?(?:open|launch|switch to|go to|navigate to|visit|click|tap|select|choose|type|"
+    r"write|press|scroll|drag|paste|copy|find|search|fill|move|close)\b", re.I,
+)
+
+
+@contextlib.contextmanager
+def commands(text: str, *, from_user: bool):
+    from neo2.core.agent import fastpath
+    from neo2.core.config import settings
+
+    active = (from_user and getattr(settings(), "_realtime_preview", False)
+              and sum(bool(_ACTION.match(part.strip())) for part in fastpath.SPLIT.split(text)) >= 2)
+    token = _sequence.set(active)
+    try:
+        yield
+    finally:
+        _sequence.reset(token)
+
+
+def effort_override() -> str | None:
+    from neo2.core.config import settings
+
+    return "low" if _sequence.get() and "screen_effort" not in settings().model_fields_set else None
+
+
 def enabled() -> bool:
     """Is the model invited to send several actions per reply (and to finish with its last ones)?
     Off by default: the default changes only after the user's A/B (DECISIONS 47)."""
+    from neo2.core.config import settings
+
+    if _sequence.get() and "batch_actions" not in settings().model_fields_set:
+        return True
     return bool(_setting("batch_actions", False, False))
 
 

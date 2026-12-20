@@ -170,6 +170,55 @@ def test_typed_words_never_turn_the_mic_on(voice):
     assert voice.typed == []  # Live answered, as before; no second brain was asked
 
 
+@pytest.mark.parametrize("source", ["ui", "ptt"])
+def test_manual_wake_keeps_the_first_words_while_connecting(voice, monkeypatch, source):
+    async def run():
+        opening, release = asyncio.Event(), asyncio.Event()
+        ensure = voice._ensure_session
+
+        async def delayed():
+            opening.set()
+            await release.wait()
+            await ensure()
+
+        monkeypatch.setattr(voice, "_ensure_session", delayed)
+        await _mic_frames(voice, [_QUIET])  # idle audio stays local
+        wake = asyncio.create_task(voice.push_to_talk(True) if source == "ptt" else voice.wake(source))
+        await opening.wait()
+        frames = [_LOUD, _QUIET, _LOUD]
+        reader = asyncio.create_task(_mic_frames(voice, frames))
+        await asyncio.sleep(0)  # the first words arrive before the socket opens
+        release.set()
+        await asyncio.wait_for(asyncio.gather(wake, reader), 1)
+        assert [chunk.data for chunk in voice._live.audio] == frames
+
+    asyncio.run(run())
+
+
+def test_failed_manual_wake_drops_the_audio_and_releases_the_mic_loop(voice, monkeypatch):
+    async def run():
+        opening, release = asyncio.Event(), asyncio.Event()
+
+        async def failed():
+            opening.set()
+            await release.wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(voice, "_ensure_session", failed)
+            wake = asyncio.create_task(voice.wake("ui"))
+            await opening.wait()
+            reader = asyncio.create_task(_mic_frames(voice, [_LOUD, _LOUD]))
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(asyncio.gather(wake, reader), 1)
+        assert voice._live is None and not voice._listening
+        await voice.wake("ui")
+        await _mic_frames(voice, [_QUIET])
+        assert [chunk.data for chunk in voice._live.audio] == [_QUIET]
+
+    asyncio.run(run())
+
+
 def test_a_wake_with_nothing_said_goes_idle_after_listen_timeout(voice, capsys):
     async def run():
         await voice.wake("voice")
@@ -298,12 +347,14 @@ def test_quiet_since_still_counts_typed_text_and_model_turns(voice):
 # ---- a spoken routine said with pauses -----------------------------------------------------------
 
 
-def test_live_ends_a_turn_after_700_ms_of_silence():
-    """Every reply waits this long after the user stops: it stays short (a routine's pauses are the
-    collector's to bridge, below)."""
-    from neo2.core.voice import live as live_mod
+def test_end_of_speech_can_be_tuned_independently_of_the_wake_timeout(monkeypatch):
+    from neo2.core.config import Settings
 
-    assert live_mod._LIVE_VAD_SILENCE_MS == 700
+    monkeypatch.delenv("NEO_SPEECH_END_MS", raising=False)
+    assert Settings().speech_end_ms == 500
+    for value, expected in [("800", 800), ("1", 350), ("5000", 1500), ("oops", 500)]:
+        monkeypatch.setenv("NEO_SPEECH_END_MS", value)
+        assert Settings().speech_end_ms == expected
 
 
 def test_a_routine_said_with_a_pause_is_saved_whole(voice, monkeypatch):
@@ -436,3 +487,116 @@ def test_local_followup_uses_the_setting_and_a_stop_clears_it(monkeypatch, capsy
     assert "answered; listening" in capsys.readouterr().out
     asyncio.run(v.interrupt())
     assert v._followup_until == 0.0  # never arms again from a stale window
+
+
+def test_local_push_to_talk_release_ends_capture_without_waiting_out_the_silence(monkeypatch):
+    import sys
+
+    v, local_mod = _local(monkeypatch)
+    v._ptt = True
+    v._decode_lock = threading.Lock()
+    v._stt = NS(generate=lambda _: NS(text="open Notes"))
+    monkeypatch.setattr(local_mod.early(), "listening", lambda *args: False)
+    mx = NS(array=np.asarray)
+    monkeypatch.setitem(sys.modules, "mlx", NS(core=mx))
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    reads = []
+    frame = np.full(local_mod.MIC_RATE // 10, 12000, dtype=np.int16).tobytes()
+
+    async def read():
+        reads.append(1)
+        if len(reads) == 4:
+            await v.push_to_talk(False)
+        assert len(reads) <= 4
+        return frame
+
+    v.mic = NS(read=read)
+    assert asyncio.run(v._capture_utterance()) == "open Notes"
+    assert len(reads) == 4
+
+
+def test_live_probe_requests_audio_without_sending_a_turn(voice, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    requested = []
+
+    @asynccontextmanager
+    async def connect(*, model, config):
+        requested.append(config.response_modalities)
+        yield object()  # no audio or text is sent by the probe
+
+    monkeypatch.setattr(voice, "_client", NS(aio=NS(live=NS(connect=connect))))
+    asyncio.run(voice.probe())
+    assert requested == [["AUDIO"]]
+
+
+@pytest.mark.parametrize("repo,family", [
+    ("mlx-community/parakeet-tdt-0.6b-v3", "parakeet"),
+    ("mlx-community/Kokoro-82M-bf16", "kokoro"),
+])
+def test_speech_loader_knows_the_family_of_a_pinned_snapshot(monkeypatch, tmp_path, repo, family):
+    from neo2.core import models
+    from neo2.core.voice.local import _load_speech_model
+
+    snapshot = str(tmp_path / models.revision(repo))
+    monkeypatch.setattr(models, "local_path", lambda _: snapshot)
+
+    def load(path, *, model_name_parts):
+        return path, model_name_parts[0]
+
+    assert _load_speech_model(load, repo) == (snapshot, family)
+
+
+def test_custom_speech_model_keeps_its_own_loader_defaults():
+    from neo2.core.voice.local import _load_speech_model
+
+    assert _load_speech_model(lambda path: path, "custom/voice") == "custom/voice"
+
+
+def test_preview_warm_connection_stops_audio_and_ignores_late_replies(voice, monkeypatch):
+    from neo2.core.config import settings
+    from neo2.core.voice import live as module
+
+    settings().activate_preview()
+
+    async def run():
+        await voice.wake("ui")
+        live = voice._live
+        await voice._on_message(heard("What time is it?"), [], [], live)
+        voice._turn_open = False
+        voice._last_turn_end = time.time()
+        voice._result_pending = False
+        await asyncio.sleep(0.65)
+        assert voice._live is live and voice._parked_at and not voice._listening
+        assert not voice._agent_session.voice_owned
+        await _mic_frames(voice, [_LOUD, _LOUD])
+        assert not live.audio
+        await voice._on_message(audio(4), [], [], live)
+        assert not voice.spk.played
+        # The fixture fakes opening the socket. Real session code handles warm reuse.
+        monkeypatch.setattr(voice, "_ensure_session", module.LiveVoice._ensure_session.__get__(voice))
+        await voice.wake("ui")
+        assert voice._live is live and not voice._parked_at and voice._listening
+        assert voice._agent_session.voice_owned and not voice._words_at
+        await _mic_frames(voice, [_QUIET])
+        assert len(live.audio) == 1
+        # A wake without a completed turn cannot extend the keepalive.
+        assert await _closed_within(voice, 1) is not None
+
+    asyncio.run(run())
+
+
+def test_preview_push_to_talk_interrupts_immediately(voice):
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+
+    async def run():
+        await voice.wake("ui")
+        voice._speaking = voice._turn_audio = voice._turn_open = True
+        voice._speaking_since = time.time()
+        await voice.push_to_talk(True)
+        assert voice.spk.interrupts == 1 and not voice._speaking and voice._ptt
+        assert voice._gate == "mute"
+
+    asyncio.run(run())

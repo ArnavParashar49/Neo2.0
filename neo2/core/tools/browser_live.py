@@ -716,7 +716,7 @@ _FAVICON_TYPES = {
 }
 _WARM_S = 600.0  # a closed card's page stays open this long, for Reopen
 _CLOSE_AFTER_S = 1.5  # a finished job's card folds away this long after it ends
-_PRESENT_S = 0.24  # NEO's cursor gets this long to reach a target before it acts
+_PRESENT_S = 0.09  # visible pointer lead before a click, key or fill
 _THUMB_AFTER_S = 0.35
 _TAKE_S = 8.0
 _USER_TURN_S = 60.0  # a word to NEO (voice) this recent is the user asking it to go on

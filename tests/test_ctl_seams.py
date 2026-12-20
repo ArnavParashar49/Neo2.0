@@ -273,7 +273,8 @@ _SCANNED_DIRS = ("tools", "tools/computer", "decide", "decide/kinds")
 _ACTUATORS = (
     {("neo2.core.tools.computer.input", n) for n in ("click", "drag", "scroll", "type_text", "hotkey", "_post", "_post_to_pid")}
     | {("neo2.core.tools.computer.ax", n) for n in ("press", "press_el", "press_element", "set_value", "set_el_value", "focus_el",
-                                                    "press_menu_item", "perform_action", "set_attribute")}
+                                                    "press_menu_item", "insert_text", "dismiss_selected_popup", "perform_action", "set_attribute",
+                                                    "replace_span", "search_input", "_recover_empty_field")}
     | {("neo2.core.decide.axkit", n) for n in ("perform", "set_text", "set_search", "clear_text", "post_return", "_put", "_type")}
     | {("neo2.core.decide.media", n) for n in ("_perform", "_post_return", "_set_query")}
 )  # fmt: skip
@@ -581,16 +582,21 @@ def test_no_event_is_posted_past_the_input_door():
     """CGEventPost / CGEventPostToPid are called in input's two doors only (and by the self-test's
     watch to let go of NEO's own gesture, which it posts through its Mac)."""
     root = Path(runtime.__file__).resolve().parent
-    posts: list[tuple[str, str]] = []  # (file, the top-level function or class it is in)
+    posts: list[tuple[str, str, str]] = []
     for path in root.rglob("*.py"):
         for top in ast.parse(path.read_text()).body:
             for node in ast.walk(top):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("CGEventPost", "CGEventPostToPid"):
-                    posts.append((str(path.relative_to(root)), getattr(top, "name", "")))
+                    owner = getattr(top, "name", "")
+                    if isinstance(top, ast.ClassDef):
+                        method = next(part for part in top.body if node in ast.walk(part))
+                        owner += "." + getattr(method, "name", "")
+                    posts.append((str(path.relative_to(root)), owner, node.func.attr))
     assert sorted(posts) == [
-        ("selftest/mac.py", "Mac"),  # Mac.post: the watch letting go of NEO's own button, in the test window
-        ("tools/computer/input.py", "_post"),
-        ("tools/computer/input.py", "_post_to_pid"),
+        ("selftest/mac.py", "Mac.post", "CGEventPost"),
+        ("selftest/mac.py", "Mac.release_direct", "CGEventPostToPid"),
+        ("tools/computer/input.py", "_post", "CGEventPost"),
+        ("tools/computer/input.py", "_post_to_pid", "CGEventPostToPid"),
     ]
 
 

@@ -108,3 +108,18 @@ test("index.html#/keys is Brains & Keys, and only it", () => {
     assert.ok(keysApp.includes(clear), clear);
   }
 });
+
+test("chat and notch open the protected window through the core even when a brain is already configured", () => {
+  const app = read("ui/src/App.tsx");
+  const header = app.split("const headActions = (")[1].split("const header =")[0];
+  assert.match(header, /aria-label="Open Brains &amp; Keys" onClick=\{openKeys\}/);
+  assert.equal(app.split("{headActions}").length - 1, 3);
+  assert.ok(app.includes("useOpenKeys(neo)"));
+  assert.equal(app.split("setUp={openKeys} phase={phase}").length - 1, 2);
+  assert.equal(app.split('onClick={openKeys} disabled={phase === "opening"}').length - 1, 2);
+  assert.match(cardNote("timeout") ?? "", /Try opening/);
+  assert.ok(!app.includes("keys_ticket") && !app.includes("show_keys"));
+  assert.match(cardNote("offline") ?? "", /reconnect/);
+  const settings = read("ui/src/keys/KeysApp.tsx");
+  assert.match(settings, /invoke\("show_keys"\)[\s\S]*await w\.show\(\)[\s\S]*await w\.setFocus\(\)/);
+});

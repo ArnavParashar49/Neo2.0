@@ -7,12 +7,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { KeysWire, RESULT_OF, type SocketLike, type WireDeps } from "../src/keys/wire.ts";
+import { asDetail, KeyReads } from "../src/keys/reads.ts";
 import {
   budgetRows, budgetsAfter, endpointBody, endpointProblem, errorText, formFrom, formFromEndpoint, formFromTemplate,
-  keyMustBeRetyped, lightFor, modelOptions, oldCopiesText, providerChoices, quickSetup, quickSetupWith, rolesChanges,
-  rolesErrorText, shadowNote, sourceText, testText,
+  hasSavedKey, keyMustBeRetyped, keySaveError, lightFor, modelOptions, oldCopiesText, providerChoices, quickSetup, quickSetupWith, rolePick, rolesChanges, rotationKeys,
+  providersInUse, rolesErrorText, shadowNote, sourceText, testText,
 } from "../src/keys/model.ts";
-import type { BrainsDetail } from "../src/keys/types.ts";
+import type { BrainsDetail, Result } from "../src/keys/types.ts";
 
 const TICKET = "ab".repeat(32);
 const KEY = "sk-ant-TEST-0000-abcdefghijkl";
@@ -189,6 +190,74 @@ test("a command the core never answers ends as a timeout", async () => {
   assert.equal(h.wire.waiting, 0);
 });
 
+test("only one settings mutation can be in flight while reads continue, without buffering any keys", async () => {
+  const h = await opened();
+  const events: boolean[] = [];
+  h.wire.on("writing", (busy) => events.push(busy));
+  const first = h.wire.request("key_save", { provider: "gemini", key: KEY });
+  for (const cmd of ["key_save", "key_remove", "custom_save", "custom_remove", "brains_set", "brains_restart"]) {
+    assert.equal((await h.wire.request(cmd, { key: KEY })).error, "busy");
+  }
+  const read = h.wire.request("brains_get");
+  assert.equal(h.sockets[0].sent.length, 2);
+  assert.ok(!holds(h.wire, KEY));
+  h.sockets[0].recv("brains_detail", { id: "r2", ok: true });
+  assert.equal((await read).ok, true);
+  assert.deepEqual(events, [true]);
+  await h.run(30000);
+  assert.equal((await first).error, "timeout");
+  h.sockets[0].send = () => { throw Error("offline"); };
+  assert.equal((await h.wire.request("key_save", { key: KEY })).error, "offline");
+  assert.deepEqual(events, [true, false, true, false]);
+  assert.equal(h.wire.waiting, 0);
+});
+
+test("a stalled ticket, unopened socket or missing hello gets a fresh connection and never replays a command", async () => {
+  const ticket = Promise.withResolvers<string>();
+  let pending = true;
+  const h = harness(() => pending ? ticket.promise : Promise.resolve(TICKET));
+  h.wire.start();
+  await h.run(8000);
+  pending = false;
+  await h.run(1500);
+  assert.equal(h.sockets.length, 1);
+  ticket.reject("forbidden");
+  await h.tick();
+  assert.equal(h.wire.status, "connecting");
+  await h.run(8000);
+  assert.equal(h.sockets[0].readyState, 3);
+  await h.run(1500);
+  const socket = h.sockets.at(-1)!;
+  socket.open();
+  await h.run(8000);
+  assert.equal(socket.readyState, 3);
+  await h.run(1500);
+  const current = h.sockets.at(-1)!;
+  current.open();
+  current.recv("hello", { state: "idle" });
+  await h.run(8000);
+  assert.equal(h.wire.status, "open");
+  assert.deepEqual(current.sent, []);
+  assert.equal(h.tickets(), 4);
+});
+
+test("old ticket promises and closed sockets cannot clobber a manual retry", async () => {
+  const delayed = Promise.withResolvers<string>();
+  let ask = 0;
+  const h = harness(() => ++ask === 1 ? delayed.promise : Promise.resolve(TICKET));
+  h.wire.start();
+  h.wire.stop();
+  h.wire.start();
+  await h.tick();
+  h.sockets[0].open();
+  h.sockets[0].recv("hello", {});
+  delayed.reject("forbidden");
+  await h.tick();
+  assert.equal(h.wire.status, "open");
+  assert.deepEqual(await h.wire.request("toString"), { ok: false, error: "unknown" });
+  assert.equal(h.sockets[0].sent.length, 0);
+});
+
 test("the hello, brains, problems and state reach their listeners; stop ends it all", async () => {
   const h = await opened();
   const got: string[] = [];
@@ -244,6 +313,13 @@ const DETAIL: BrainsDetail = {
   store: { path: "~/.neo/api_keys.json", ok: true },
 };
 
+test("opening setup skips default cloud roles until the provider has a key", () => {
+  const fresh = { ...DETAIL, keys: {}, custom: [] };
+  assert.deepEqual(providersInUse(fresh), []);
+  assert.deepEqual(providersInUse({ ...fresh, custom: DETAIL.custom }), ["custom:ollama"]);
+  assert.deepEqual(providersInUse({ ...fresh, keys: { anthropic: DETAIL.keys.anthropic } }), ["anthropic"]);
+});
+
 test("brains_set gets only what changed; one-step commands follow Quick replies off Gemini", () => {
   const was = formFrom(DETAIL);
   assert.deepEqual(rolesChanges(was, DETAIL), {});
@@ -283,6 +359,48 @@ test("the menus offer only what a role can use", () => {
   assert.deepEqual(opts.map((o) => o.ref), ["claude@claude-opus-5-5", "claude@claude-sonnet-5-5"], "the current brain stays in its menu");
   const ollama = { provider: "custom:ollama", ok: true, models: [{ id: "llava", label: "llava", sees: true, tools: true, context: null }], defaults: {} };
   assert.deepEqual(modelOptions("custom:ollama", "eyes", ollama, null, DETAIL), [], "an endpoint that doesn't see never looks");
+});
+
+test("live capabilities restrict saved endpoint aliases, role menus and first-run defaults", () => {
+  const model = { id: "special", label: "Special", tools: true, sees: true, eyes_only: true, context: null };
+  const text = { ...model, id: "text", eyes_only: false, sees: false };
+  const list = { provider: "anthropic", ok: true, models: [model, text], defaults: {} };
+  for (const role of ["brain", "quick"] as const) {
+    assert.deepEqual(modelOptions("anthropic", role, list, null, DETAIL).map((m) => m.ref), ["claude@text"]);
+  }
+  assert.deepEqual(modelOptions("anthropic", "eyes", list, null, DETAIL).map((m) => m.ref), ["claude@special"]);
+  assert.equal(quickSetup("anthropic", { brain: "claude@special" }, list.models), null);
+  assert.equal(quickSetup("anthropic", { brain: "claude@text" }, [{ ...text, tools: false }]), null);
+  assert.deepEqual(quickSetup("anthropic", { brain: "claude@text", quick: "claude@special", eyes: "claude@text" }, list.models),
+    { brain: "claude@text", fast_brain: "claude@text", light_brain: "", eyes_brain: "" });
+  assert.deepEqual(quickSetupWith("anthropic", model), { eyes_brain: "claude@special" });
+  const cp = { ...DETAIL.custom[0], vision: true, model: text.id };
+  const d = { ...DETAIL, custom: [cp] };
+  assert.deepEqual(modelOptions(cp.id, "eyes", { ...list, provider: cp.id, models: [text] }, null, d), []);
+});
+
+test("external edits refresh just the affected providers, including in-flight reads", async () => {
+  const reads = new KeyReads();
+  assert.deepEqual(reads.sync(DETAIL), []);
+  const old = Promise.withResolvers<Result>();
+  const stale = reads.models(() => old.promise, "anthropic");
+  const other = reads.models(async () => ({ ok: true, provider: "groq", defaults: {}, models: [] }), "groq");
+  await other;
+  const changed = { ...DETAIL, keys: { ...DETAIL.keys, anthropic: { ...DETAIL.keys.anthropic, saved: "later" } },
+    custom: [{ ...DETAIL.custom[0], model: "another" }] };
+  assert.deepEqual(reads.sync(changed), ["anthropic", "custom:ollama"]);
+  assert.deepEqual(reads.sync(changed), []);
+  old.resolve({ ok: true, provider: "anthropic", defaults: {}, models: [] });
+  assert.equal(await stale, null);
+  const ask = async (_: string, body?: Record<string, unknown>) => {
+    assert.equal(body?.refresh, true);
+    return { ok: true, provider: body?.provider, defaults: {}, models: [] };
+  };
+  assert.equal(reads.models(ask, "groq"), other);
+  assert.ok(await reads.models(ask, "anthropic"));
+  reads.invalidate("anthropic");
+  assert.ok(await reads.models(ask, "anthropic"));
+  assert.deepEqual(reads.sync({ ...changed, custom: [] }), ["custom:ollama"]);
 });
 
 test("where a key comes from, in words; a value never", () => {
@@ -362,4 +480,86 @@ test("an endpoint moved to another host asks for its key again; the core's refus
     "That looks like an API key — paste it under Providers, not as a brain or a name.");
   assert.match(rolesErrorText("no_tools", "backup_brains"), /Backup answers tasks too/);
   assert.match(oldCopiesText(2, "~/.neo/api_keys.json"), /^2 older copies of ~\/\.neo\/api_keys\.json .* may hold keys/);
+});
+
+test("model lists coalesce by provider and a key replacement invalidates both pending and completed reads", async () => {
+  const reads = new KeyReads();
+  const pending: ReturnType<typeof Promise.withResolvers<Result>>[] = [];
+  const ask = () => {
+    const req = Promise.withResolvers<Result>();
+    pending.push(req);
+    return req.promise;
+  };
+  const previous = reads.models(ask, "gemini");
+  assert.equal(reads.models(ask, "gemini"), previous);
+  const newer = reads.models(ask, "gemini", true);
+  const other = reads.models(ask, "groq");
+  const response = { ok: true, provider: "gemini", models: [], defaults: {} };
+  pending[1].resolve(response);
+  pending[2].resolve(response);
+  pending[0].resolve({ ...response, defaults: { brain: "stale" } });
+  assert.deepEqual(await newer, response);
+  assert.equal(await previous, null);
+  assert.equal(await other, null, "wrong provider");
+  assert.equal(reads.models(ask, "gemini"), newer);
+  reads.invalidate("gemini");
+  const next = reads.models(ask, "gemini");
+  assert.notEqual(next, newer);
+  pending[3].resolve({ ...response, ok: false });
+  assert.equal((await next)?.ok, false);
+  const retry = reads.models(ask, "gemini");
+  assert.notEqual(retry, next, "failures are retriable");
+  reads.reset();
+  pending[4].resolve(response);
+  assert.equal(await retry, null, "reconnected to a different core");
+});
+
+test("late or incomplete settings replies never replace a newer snapshot", async () => {
+  const reads = new KeyReads();
+  const older = Promise.withResolvers<Result>();
+  const first = reads.detail(() => older.promise);
+  const fresh = reads.detail(async () => DETAIL as unknown as Result);
+  assert.deepEqual(asDetail((await fresh)!), DETAIL);
+  older.resolve({ ok: false, error: "timeout" });
+  assert.equal(await first, null);
+  assert.equal(asDetail({ ok: false, catalog: [] }), null);
+  const stale = reads.detail(async () => DETAIL as unknown as Result);
+  reads.reset();
+  assert.equal(await stale, null);
+});
+
+test("role switches never invent a model or choose one without the required capabilities", () => {
+  const openrouter = { ...DETAIL.catalog[1], id: "openrouter" };
+  const d = { ...DETAIL, catalog: [...DETAIL.catalog, openrouter], keys: { ...DETAIL.keys, openrouter: DETAIL.keys.gemini } };
+  const text = { id: "test/text", label: "Text", sees: false, tools: false, context: null };
+  const list = { provider: "openrouter", ok: true, defaults: { brain: "openrouter@test/text" }, models: [text] };
+  assert.equal(rolePick("openrouter", "brain", list, d), null);
+  assert.equal(rolePick("openrouter", "eyes", list, d), null);
+  assert.equal(rolePick("openrouter", "quick", list, d), "openrouter@test/text");
+  assert.equal(rolePick("openrouter", "brain", { ...list, models: [text, { ...text, tools: true, id: "a/b" }] }, d), "openrouter@a/b");
+  assert.equal(rolePick("openrouter", "quick", list, DETAIL), null, "key removed while loading");
+  assert.equal(rolePick("gemini", "brain", list, d), null, "stale response from another provider");
+});
+
+test("extra keys are kept by omission, cleared explicitly and validated before replacement", () => {
+  assert.deepEqual(rotationKeys(" ", false), {});
+  assert.deepEqual(rotationKeys("", true), { extra: [] });
+  assert.deepEqual(rotationKeys(' "mock1",mock2 ', false), { extra: ["mock1", "mock2"] });
+  for (const bad of ["a,,b", "a, two words", Array(11).fill("mock").join(",")]) {
+    assert.ok("problem" in rotationKeys(bad, false));
+  }
+  assert.ok(hasSavedKey({ ...DETAIL.keys.groq, also: ["saved"] }));
+  assert.equal(hasSavedKey(DETAIL.keys.groq), false);
+  assert.equal(keySaveError({ ok: false, error: "timeout", message: "The provider timed out." }), "The provider timed out.");
+  assert.match(keySaveError({ ok: false, error: "disconnected" }), /confirm/);
+  assert.ok(!keySaveError({ ok: false, error: "unknown", message: KEY }).includes(KEY));
+  assert.match(testText({ ok: true, message: "Works.", credit: { balance: 0, currency: "USD" } }), /balance 0 USD/);
+});
+
+test("editing an endpoint preserves reasoning and detects saved keys even when another source wins", () => {
+  const original = { ...DETAIL.custom[0], reasoning: true, base_url: "https://api.example.com/v1" };
+  const d = { ...DETAIL, custom: [original], keys: { ...DETAIL.keys, [original.id]: { ...DETAIL.keys.groq, also: ["saved"] } } };
+  const form = formFromEndpoint(original);
+  assert.equal(endpointBody(form).reasoning, true);
+  assert.equal(keyMustBeRetyped({ ...form, base_url: "https://other.example.com/" }, d), true);
 });

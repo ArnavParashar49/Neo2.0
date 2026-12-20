@@ -45,6 +45,7 @@ mac = [  # the macOS tools: see, click, type, apps, files, shell, mail, calendar
     "pyobjc-framework-ScreenCaptureKit>=12.2,<13; sys_platform == 'darwin'",
     "pyobjc-framework-Vision>=12.2,<13; sys_platform == 'darwin'",
     "pillow",
+    "rich", "scipy",  # local symbol names and contour extraction
     "tld",  # a site's registrable domain (neo2.core.decide.sites)
     "lxml",  # a site's own search form / OpenSearch description
     "python-dateutil",  # recurring events (RRULE) when a calendar is read by script
@@ -99,10 +100,12 @@ exclude = ["neo", "neo.*"]  # the repo-only compatibility shim: never in the whe
 
 [tool.setuptools.package-data]
 neo2 = ["py.typed"]
+"neo2.core.agent" = ["whiteboard.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
   "portable: runs with the core install alone, on Linux as on macOS (CI's sdk-core job: pytest -m portable)",
   "bench: controls-bench regression thresholds (bench/controls; hermetic)",

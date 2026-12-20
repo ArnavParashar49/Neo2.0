@@ -32,10 +32,10 @@ def _env(tmp_path, monkeypatch):
     confirm.cancel("test")
 
 
-def _reflex(intent="agent_task"):
+def _reflex(intent="agent_task", *, screen=False):
     class R:
         async def decide(self, t):
-            return Decision(intent, 0.95, False, 0.0, False, 0.0, "laya+head", reply=False, reply_p=0.1)
+            return Decision(intent, 0.95, False, 0.0, screen, float(screen), "laya+head", reply=False, reply_p=0.1)
 
     return R()
 
@@ -149,6 +149,36 @@ def test_a_fast_path_card_is_the_sessions_and_its_answer_runs_it_without_a_model
     asyncio.run(go())
     assert log == [("one", "user"), ("one", "approval"), ("two", "approval")]
     assert brain.calls == 0  # nothing went to a model
+
+
+@pytest.mark.parametrize("screen", [True, False])
+def test_preview_live_approval_keeps_original_provider_role(monkeypatch, screen):
+    """A Live goal can use the regular screen agent without a pinned-window planner."""
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+    calls, log = [], []
+    _messenger(monkeypatch, log)
+    model = Brain([Turn(tool_calls=[ToolCall("a", "zz_msg", {"text": "hi", "app": "one"})]),
+                   Turn(text="Done.")])
+
+    def select(purpose="agent"):
+        calls.append(purpose)
+        return model
+
+    monkeypatch.setattr(sess_mod, "brain", select)
+    monkeypatch.setattr(sess_mod.prefetch, "start", lambda *a, **kw: None)
+
+    async def go():
+        session = Session(reflex=_reflex(screen=screen))
+        reply = await session.handle("tell zz hi", origin="live")
+        assert reply.route == "confirm"
+        assert (await session.answer(True, text="yes")).route == "confirm"
+        assert (await session.answer(True, text="yes")).text == "Done."
+        assert log == [("one", "agent"), ("one", "approval"), ("two", "approval")]
+
+    asyncio.run(go())
+    assert calls == ["vision" if screen else "agent"] * 2
 
 
 def test_a_card_restaged_for_an_agent_stays_the_agents(monkeypatch):

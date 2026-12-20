@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable
 
@@ -32,9 +33,25 @@ _SENT_RE = re.compile(r"(?<=[.!?])\s+")
 # One knob for both windows — settings().listen_timeout_s: how long NEO waits for words after
 # "Neo", and how long it keeps listening after a reply without needing the wake word again.
 _MAX_UTTER_S = 20.0
-_SILENCE_MS = 800  # trailing silence that ends an utterance (silero)
 _VAD_CHUNK = 512  # silero works on 32 ms windows at 16 kHz
-_PARTIAL_EVERY_S = 1.2  # re-transcribe the growing buffer this often for live partials
+_PARTIAL_EVERY_S = 0.55  # hear the opening command while the user is still talking
+_LONG_PARTIAL_S = 1.2  # bound re-transcription work as the audio buffer grows
+
+
+def _load_speech_model(loader, repo: str):
+    """Resolve pinned weights locally while preserving the model family for MLX Audio.
+
+    The cached path ends in a revision hash. Neither of the default models declares
+    its type in config.json, so the loader needs the name from the original repo.
+    """
+    from neo2.core import models
+
+    path = models.local_path(repo)
+    if path == repo:
+        return loader(path)
+    from mlx_audio.utils import get_model_name_parts
+
+    return loader(path, model_name_parts=get_model_name_parts(repo))
 
 
 class LocalVoice(OnDemandMic):
@@ -42,6 +59,7 @@ class LocalVoice(OnDemandMic):
     # (Class defaults too, as LiveVoice has them: a voice built without __init__ still has them.)
     _listen_timeout_override: float | None = None  # one check-in reply; normal turns use settings
     _last_utterance_started_at: float | None = None  # monotonic: when the latest utterance began
+    _speech_endpoint: float | None = None  # optional timing data, never required to deliver a request
     _checkin_reply: asyncio.Future[str] | None = None  # what the reply to a check-in said ("" = nothing)
     _checkin_capture = False  # hearing the reply to a check-in: its live partials are shown, never acted on
 
@@ -51,6 +69,7 @@ class LocalVoice(OnDemandMic):
         self.spk = Speaker()
         self._wake: WakeSpotter | None = None
         self._stt = None
+        self._decode_lock = threading.Lock()
         self._tts = None
         self._loop_task: asyncio.Task | None = None
         self._handler: asyncio.Task | None = None
@@ -71,7 +90,7 @@ class LocalVoice(OnDemandMic):
     async def start(self) -> None:
         await asyncio.to_thread(self._load_models)
         try:
-            self._mic_begin()  # open now only if "Neo" is listened for
+            await self._mic_begin()  # open now only if "Neo" is listened for
             self.spk.start()
         except Exception:
             self.mic.stop()  # never leave the microphone open behind a voice that didn't start
@@ -85,12 +104,12 @@ class LocalVoice(OnDemandMic):
         from mlx_audio.stt.utils import load as stt_load
         from mlx_audio.tts.utils import load_model as tts_load
 
-        from neo2.core import effects, models
+        from neo2.core import effects
 
         effects.guard("model", f"load the speech-to-text model ({s.stt_model}) into memory", via=stt_load)
-        self._stt = stt_load(models.local_path(s.stt_model))  # pinned revisions for the defaults
+        self._stt = _load_speech_model(stt_load, s.stt_model)
         effects.guard("model", f"load the text-to-speech model ({s.tts_model}) into memory", via=tts_load)
-        self._tts = tts_load(models.local_path(s.tts_model))
+        self._tts = _load_speech_model(tts_load, s.tts_model)
         try:
             from silero_vad import VADIterator, load_silero_vad
 
@@ -99,7 +118,7 @@ class LocalVoice(OnDemandMic):
                 self._vad_model,
                 threshold=0.5,
                 sampling_rate=MIC_RATE,
-                min_silence_duration_ms=_SILENCE_MS,
+                min_silence_duration_ms=s.speech_end_ms,
                 speech_pad_ms=200,
             )
         except Exception as e:  # noqa: BLE001 — fall back to the energy gate
@@ -112,6 +131,7 @@ class LocalVoice(OnDemandMic):
         self._stt.generate(mx.array(np.zeros(MIC_RATE, dtype=np.float32)))
 
     async def close(self) -> None:
+        early().stop_stream()
         for t in (self._loop_task, self._handler):
             if t:
                 t.cancel()
@@ -178,8 +198,10 @@ class LocalVoice(OnDemandMic):
         from neo2.core.reflex import outcomes
 
         # Cut off right as NEO started speaking: its answer was wrong (Laya learns from that).
-        early = time.time() - self._speaking_since <= outcomes.EARLY_S if self._speaking else None
-        outcomes.stop(early=early)
+        early().stop_stream()
+        self._capturing = False
+        cut_short = time.time() - self._speaking_since <= outcomes.EARLY_S if self._speaking else None
+        outcomes.stop(early=cut_short)
         self.spk.interrupt()
         self._speaking = False
         self._followup_until = 0.0  # a stop ends the conversation: the next words need "Neo"
@@ -256,6 +278,7 @@ class LocalVoice(OnDemandMic):
             # The answer to a check-in NEO started itself: nothing in it runs straight from the
             # transcript (a TV may be talking) — not its live partials either (_emit_partial).
             self._checkin_capture = source == "check-in"
+            self._speech_endpoint = None
             try:
                 text = await self._capture_utterance()
             finally:
@@ -281,6 +304,7 @@ class LocalVoice(OnDemandMic):
                 # Everything ran without a model, and the session never sees it: it is still the
                 # user's last request (as Session._handle would note it).
                 if ran:
+                    early().unclaimed()  # the local turn ended here, no model will claim it
                     self._note_request(said)
                 # Actions stay silent; answers and failures are spoken.
                 for r in ran:
@@ -295,7 +319,12 @@ class LocalVoice(OnDemandMic):
                     print("[voice] idle")
                 await bus().set_state(NeoState.LISTENING if ran else NeoState.IDLE)
                 continue
-            self._handler = asyncio.create_task(self._handle(text))
+            # remaining() strips punctuation for matching. Keep the original
+            # sentence when the user dictated a literal or named a window.
+            from neo2.core.agent.performance import speech_ended
+
+            with speech_ended(self._speech_endpoint):
+                self._handler = asyncio.create_task(self._handle(said if settings()._realtime_preview else text))
 
     @staticmethod
     def _note_request(text: str) -> None:
@@ -327,11 +356,25 @@ class LocalVoice(OnDemandMic):
             print(f"[voice] turn failed: {e}")
             await bus().set_state(NeoState.IDLE)
 
+    def _decode(self, samples):
+        # Cancelling to_thread drops its result but doesn't stop an in-flight MLX decode.
+        # Never run a partial and the final transcript on the same model concurrently.
+        with self._decode_lock:
+            return self._stt.generate(samples)
+
     async def _capture_utterance(self) -> str:
         """Record one utterance (silero VAD; energy gate as fallback), streaming partial transcripts
         to the overlay while the user is still talking, then return the final transcript."""
         self._capturing = True
         partial_task: asyncio.Task | None = None
+        silence_s = settings().speech_end_ms / 1000
+        adaptive = settings()._realtime_preview and not self._checkin_capture
+        self._partial_pause_s = 0.0
+        self._speech_endpoint = None
+        preroll = bytearray()
+        pending_end = None
+        captured = 0
+        held = self._ptt
         no_speech_s = self._listen_timeout_override or settings().listen_timeout_s
         self._listen_timeout_override = None  # this timeout is only for the first reply
         try:
@@ -348,8 +391,18 @@ class LocalVoice(OnDemandMic):
                 self._vad.reset_states()
             while time.time() - t0 < _MAX_UTTER_S:
                 f = await self.mic.read()
-                if not f:
+                if not f or not self._capturing:
                     return ""
+                was_started = started
+                # Use sample time, including when a queue of frames arrives at once.
+                if started:
+                    captured += len(f) // 2
+                pause_s = silence_s
+                if adaptive:
+                    from neo2.core.voice.preview import DICTATION_PAUSE_S
+
+                    pause_s = max(silence_s, self._partial_pause_s,
+                                  DICTATION_PAUSE_S if captured >= MIC_RATE * 2 else 0)
                 ended = False
                 if self._vad is not None:
                     vad_buf = np.concatenate(
@@ -361,16 +414,17 @@ class LocalVoice(OnDemandMic):
 
                         ev = self._vad(torch.from_numpy(chunk.copy()), return_seconds=False)
                         if ev and "start" in ev:
+                            pending_end = None
                             if not started:
                                 self._last_utterance_started_at = time.monotonic()
                                 early().listening("speech")
                             started = True
                             last_voice = time.time()
                         elif ev and "end" in ev and started and not self._ptt:
-                            ended = True
-                    if started:
-                        frames.append(f)
-                        last_voice = time.time()
+                            # Silero has already waited the configured minimum.
+                            pending_end = captured
+                    if pending_end is not None and not self._ptt:
+                        ended = captured - pending_end >= round(MIC_RATE * (pause_s - silence_s))
                 else:  # energy gate
                     level = rms(f)
                     if not started:
@@ -381,19 +435,30 @@ class LocalVoice(OnDemandMic):
                             early().listening("speech")
                         started = True
                         last_voice = time.time()
-                    if started:
-                        frames.append(f)
-                        if time.time() - last_voice > _SILENCE_MS / 1000 and not self._ptt:
-                            ended = True
-                if ended:
-                    break
+                    if started and time.time() - last_voice > pause_s and not self._ptt:
+                        ended = True
+                if started:
+                    if not was_started and preroll:
+                        frames.append(bytes(preroll))
+                        preroll.clear()
+                    frames.append(f)
+                elif adaptive:
+                    # The detector may need several frames to recognize an onset.
+                    # Keep only the previous 200 ms of this active capture.
+                    preroll.extend(f)
+                    del preroll[:-int(2 * MIC_RATE * .2)]
+                if ended or (held and not self._ptt):
+                    self._speech_endpoint = time.monotonic() - (pause_s if ended else 0)
+                    break  # releasing push-to-talk is an explicit end, even mid-silence
+                held = self._ptt
                 if not started and time.time() - t0 > no_speech_s and not self._ptt:
                     print(f"[voice] nothing said for {no_speech_s:.0f}s; idle")
                     return ""  # nobody spoke
-                # Live partials: re-transcribe the buffer so far, off the loop, at most every ~1 s.
+                # Short intervals for a command, then back off for longer dictation.
+                interval = _PARTIAL_EVERY_S if len(frames) * len(f) < 3 * 2 * MIC_RATE else _LONG_PARTIAL_S
                 if (
                     started
-                    and time.time() - last_partial > _PARTIAL_EVERY_S
+                    and time.time() - last_partial > interval
                     and (partial_task is None or partial_task.done())
                 ):
                     last_partial = time.time()
@@ -402,6 +467,7 @@ class LocalVoice(OnDemandMic):
                     )
             if not frames:
                 return ""
+            early().stop_stream()
             await bus().set_state(NeoState.THINKING)
             if partial_task and not partial_task.done():
                 partial_task.cancel()
@@ -410,9 +476,12 @@ class LocalVoice(OnDemandMic):
                 return ""
             import mlx.core as mx
 
-            res = await asyncio.to_thread(self._stt.generate, mx.array(pcm))
-            return (res.text or "").strip()
+            res = await asyncio.to_thread(self._decode, mx.array(pcm))
+            return (res.text or "").strip() if self._capturing else ""
         finally:
+            early().stop_stream()
+            if partial_task and not partial_task.done():
+                partial_task.cancel()
             self._capturing = False
             if self._wake:
                 self._wake.reset()
@@ -424,12 +493,20 @@ class LocalVoice(OnDemandMic):
             import mlx.core as mx
 
             pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            res = await asyncio.to_thread(self._stt.generate, mx.array(pcm))
+            res = await asyncio.to_thread(self._decode, mx.array(pcm))
             if res.text and self._capturing:
+                if act and settings()._realtime_preview:
+                    from neo2.core.voice.preview import pause_seconds
+
+                    self._partial_pause_s = max(self._partial_pause_s, pause_seconds(res.text))
                 await bus().say(res.text.strip(), role="user", final=False)
-                if act:
-                    early().feed(res.text.strip())
-                    asyncio.create_task(early().tick())  # act on a finished clause; never block the STT
+                if act and self._capturing:
+                    from neo2.core.tools.routines import is_setup_request
+
+                    if is_setup_request(res.text):
+                        early().stop_stream()
+                    else:
+                        early().partial(res.text.strip(), local=True)
         except asyncio.CancelledError:
             pass
         except Exception:  # noqa: BLE001 — partials are cosmetic

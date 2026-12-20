@@ -239,7 +239,9 @@ def clean_key(value: Any) -> str:
     """A pasted key as kept: spaces and quotes around it gone. One with a line break or another
     control character in it, over 512 characters, or empty is refused (ValueError, which never
     says the key)."""
-    s = str(value if value is not None else "").strip()
+    if not isinstance(value, str):
+        raise ValueError("the key must be text")
+    s = value.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
         s = s[1:-1].strip()
     if not s:
@@ -277,6 +279,14 @@ class StoredKey:
     key: str = field(repr=False)
     extra: tuple[str, ...] = field(default=(), repr=False)
     saved: str = ""
+    endpoint: str = ""  # absent on older stores and built-in providers
+
+    def matches(self, url: str) -> bool:
+        if not self.endpoint:
+            return True
+        from neo2.core.providers.keycheck import same_origin
+
+        return same_origin(self.endpoint, url)
 
     def __repr__(self) -> str:
         return f"StoredKey({mask(self.key)!r}, extra={len(self.extra)}, saved={self.saved!r})"
@@ -287,7 +297,7 @@ class KeyStore(Protocol):
 
     def get(self, provider: str) -> StoredKey | None: ...
 
-    def put(self, provider: str, key: str, extra: Sequence[str] = ()) -> None: ...
+    def put(self, provider: str, key: str, extra: Sequence[str] | None = (), *, endpoint: str = "") -> None: ...
 
     def remove(self, provider: str) -> bool: ...
 
@@ -321,8 +331,12 @@ class FileKeyStore:
                 if not isinstance(extra, list) or not all(isinstance(x, str) for x in extra):
                     raise ValueError
                 saved = e.get("saved", "")
+                endpoint = e.get("endpoint", "")
+                if not isinstance(endpoint, str):
+                    raise ValueError
                 out[pid] = StoredKey(
-                    clean_key(e["key"]), tuple(clean_key(x) for x in extra), saved if isinstance(saved, str) else ""
+                    clean_key(e["key"]), tuple(clean_key(x) for x in extra), saved if isinstance(saved, str) else "",
+                    endpoint,
                 )
             except ValueError:
                 # One entry NEO didn't write: the file isn't NEO's to rewrite without asking.
@@ -345,24 +359,29 @@ class FileKeyStore:
             e: dict[str, Any] = {"key": k.key}
             if k.extra:
                 e["extra"] = list(k.extra)
+            if k.endpoint:
+                e["endpoint"] = k.endpoint
             e["saved"] = k.saved
             body[p] = e
         data = json.dumps({"version": VERSION, "keys": body}, indent=1, ensure_ascii=False) + "\n"
         atomic_write(self.path, data.encode("utf-8"))
 
-    def put(self, provider: str, key: str, extra: Sequence[str] = ()) -> None:
+    def put(self, provider: str, key: str, extra: Sequence[str] | None = (), *, endpoint: str = "") -> None:
         """Save `key` (and, for Gemini, its extra keys) for `provider`, replacing any saved before.
+        Passing None for extra keeps the saved rotation keys when replacing only the primary.
         A file that can't be read is set aside first (never overwritten silently)."""
         pid = check_provider(provider)
         k = clean_key(key)
-        more = tuple(dict.fromkeys(x for x in (clean_key(x) for x in extra) if x != k))
+        more = tuple(dict.fromkeys(x for x in (clean_key(x) for x in extra or ()) if x != k))
         _guard(self.path, "save a key")
         with locked(self.path.parent):
             keys, st = self._read()
             if st.exists and not st.ok:
                 _quarantine(self.path)
                 keys = {}
-            keys[pid] = StoredKey(k, more, _stamp())
+            if extra is None and pid == "gemini" and pid in keys:
+                more = tuple(x for x in keys[pid].extra if x != k)
+            keys[pid] = StoredKey(k, more, _stamp(), endpoint)
             self._write(keys)
 
     def remove(self, provider: str) -> bool:
@@ -459,9 +478,61 @@ class SavedConfig:
                 saved[k] = merged
             for k in remove:
                 saved.pop(k, None)
-            data = {"version": VERSION, **{k: saved[k] for k in SAVED_FIELDS if k in saved}}
-            atomic_write(self.path, (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+            self._write(saved)
             return saved
+
+    def _write(self, saved: Mapping[str, Any]) -> None:
+        data = {"version": VERSION, **{k: saved[k] for k in SAVED_FIELDS if k in saved}}
+        atomic_write(self.path, (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    def edit_endpoint(self, store: FileKeyStore, pid: str, endpoint: Any, key: str | None = None) -> str:
+        """Edit the endpoint and its key under one writer lock. None removes an endpoint.
+
+        Write the key first, bound to its destination. Even if interrupted between files,
+        a replacement key cannot be used at the previous address. Readers load addresses first.
+        """
+        from neo2.core import brainref
+        from neo2.core.providers.keycheck import same_origin
+
+        _guard(self.path, "edit an endpoint")
+        _guard(store.path, "edit an endpoint's key")
+        if store.path.parent != self.path.parent or not pid.startswith(brainref.CUSTOM):
+            raise ValueError("invalid endpoint store")
+        with locked(self.path.parent):
+            saved, state = self.read()
+            keys, key_state = store._read()
+            if not state.ok or not key_state.ok:
+                return "store_failed"
+            original = saved.get("custom_providers") or []
+            previous = next((c for c in brainref.custom_list(original) if c.id == pid), None)
+            rest = [c for c in original if not isinstance(c, dict) or c.get("id") != pid]
+            next_keys = dict(keys)
+            if endpoint is None:
+                if len(rest) == len(original):
+                    return "not_found"
+                next_keys.pop(pid, None)
+            else:
+                if len(rest) >= brainref.MAX_CUSTOM:
+                    return "too_many"
+                rest.append(endpoint.model_dump(mode="json", exclude_none=True))
+                url = endpoint.base_url
+                if key is not None:
+                    next_keys[pid] = StoredKey(clean_key(key), saved=_stamp(), endpoint=url)
+                elif pid in keys and (
+                    previous is None or not same_origin(previous.base_url, url) or not keys[pid].matches(url)
+                ):
+                    if not endpoint.on_device:
+                        return "needs_key"
+                    next_keys.pop(pid)
+            if keys != next_keys:
+                store._write(next_keys)
+            try:
+                self._write({**saved, "custom_providers": rest})
+            except Exception:
+                if keys != next_keys:
+                    store._write(keys)
+                raise
+        return ""
 
 
 # ---- as settings sources (neo2.core.config.Settings.settings_customise_sources) ---------------------
@@ -505,7 +576,8 @@ class KeyStoreSource(PydanticBaseSettingsSource):
         aliases = key_aliases()
         for pid, k in keys.items():
             if pid.startswith("custom:"):
-                out.setdefault("custom_keys", {})[pid] = k.key
+                # Settings checks the binding after all endpoint sources (including .env) are merged.
+                out.setdefault("custom_keys", {})[pid] = k if k.endpoint else k.key
             elif pid in aliases:
                 out[aliases[pid]] = k.key
                 if pid == "gemini" and k.extra:
@@ -585,41 +657,46 @@ def sources(
         if not refused(f):
             read.insert(0, (name, _dotenv(Path(f))))  # (highest first: the later file wins)
 
-    def one(vals: Mapping[str, str], primary: str, extra_name: str | None) -> tuple[str, int] | None:
+    def one(vals: Mapping[str, str], primary: str, extra_name: str | None) -> tuple[str, tuple[str, ...]] | None:
         key = str(vals.get(primary, "") if primary else "").strip()
-        more = [x for x in str((vals.get(extra_name, "") if extra_name else "") or "").split(",") if x.strip()]
+        more = tuple(x.strip() for x in str(vals.get(extra_name, "") if extra_name else "").split(",") if x.strip())
         if not key and not more:
             return None
-        return key or more[0].strip(), len(more)
+        return key, more
 
-    def entry(primary: str, extra_name: str | None, pid: str) -> dict[str, Any]:
-        found: list[tuple[str, str, int, str]] = []  # (source, key, extras, when saved)
+    def entry(primary: str, extra_name: str | None, pid: str, url: str = "") -> dict[str, Any]:
+        found: list[tuple[str, str, tuple[str, ...], str]] = []  # (source, key, extras, when saved)
         if got := one(env, primary, extra_name):
             found.append(("env", *got, ""))
-        if pid in saved:
+        if pid in saved and saved[pid].matches(url):
             s = saved[pid]
-            found.append(("saved", s.key, len(s.extra), s.saved))
+            found.append(("saved", s.key, s.extra, s.saved))
         for name, vals in read:
             if got := one(vals, primary, extra_name):
                 found.append((name, *got, ""))
         if not found:
             return {"set": False, "source": "none", "last4": None, "extra": 0, "saved": None, "also": []}
-        src, key, n, when = found[0]
+        # GEMINI_API_KEYS and GEMINI_API_KEY have independent precedence in Settings.
+        src, primary_key, _, when = next((f for f in found if f[1]), found[0])
+        extra = next((f[2] for f in found if f[2]), ())
+        key = primary_key or extra[0]
         return {
             "set": True,
             "source": src,
             "last4": last4(key),
-            "extra": n,
+            "extra": len(set(extra) - {key}),
             "saved": when or None,
-            "also": [f[0] for f in found[1:]],
+            "also": [f[0] for f in found if f[0] != src],
         }
 
     out: dict[str, dict[str, Any]] = {}
     for pid, alias in key_aliases().items():
         out[pid] = entry(alias, "GEMINI_API_KEYS" if pid == "gemini" else None, pid)
+    if "gemini" in saved:
+        out["gemini"]["saved_extra"] = len(saved["gemini"].extra)
     for cp in custom:
         pid = str(getattr(cp, "id", "") or "")
         if pid:
             # (its template's variable at its template's host, else only a key saved under its id)
-            out[pid] = entry(getattr(cp, "key_env", None) or "", None, pid)
+            out[pid] = entry(getattr(cp, "key_env", None) or "", None, pid, cp.base_url)
     return out

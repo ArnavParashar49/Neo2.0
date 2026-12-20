@@ -360,8 +360,15 @@ export function useNeo(opts: { surface?: "overlay" | "window" } = {}) {
   /** Returns whether the command actually went out (the core may be restarting). */
   const send = useCallback((cmd: Record<string, unknown>): boolean => {
     if (sock.current?.readyState !== WebSocket.OPEN) return false;
-    sock.current.send(JSON.stringify(cmd));
-    return true;
+    try {
+      sock.current.send(JSON.stringify(cmd));
+      return true;
+    } catch {
+      // The core can restart between the state check and the send. Reconnect
+      // through the usual close handler, without replaying the command.
+      try { sock.current?.close(); } catch { /* already closing */ }
+      return false;
+    }
   }, []);
   hub.setSender(send);
   cam.setSender(send);

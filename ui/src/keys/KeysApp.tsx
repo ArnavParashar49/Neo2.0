@@ -6,12 +6,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { openExternal } from "../shell";
 import { KeysWire, tauriDeps, type WireStatus } from "./wire";
+import { asDetail, KeyReads } from "./reads";
 import { KEYED, QUICK, TEMPLATE_KEY_URLS, costBadge, keyPage, providerOf, show } from "./catalog";
 import { cleanKey, hint } from "./keyshape";
 import {
   FIELD, badges, budgetRows, budgetsAfter, cliLines, configured, endpointBody, endpointProblem, errorText,
   formFrom, formFromEndpoint, formFromTemplate, headline, keyMustBeRetyped, modelOptions, oldCopiesText, onThisMac,
-  providerChoices, providersInUse,
+  hasSavedKey, keySaveError, providerChoices, providersInUse, rolePick, rotationKeys,
   quickSetup, quickSetupWith, refFor, rolesChanges, rolesErrorText, shadowNote, sourceText, templates, testText,
   voiceChoice, type EndpointForm, type Role, type RoleForm,
 } from "./model";
@@ -48,43 +49,82 @@ export function KeysApp() {
   // The first run's quick path while NEO has no model; once shown it stays until the user leaves it.
   const [mode, setMode] = useState<"auto" | "quick" | "all">("auto");
   const [restarting, setRestarting] = useState<Msg>(null);
-  const asked = useRef(new Set<string>());
+  const reads = useMemo(() => new KeyReads(), []);
+  const [readError, setReadError] = useState("");
+  const [writing, setWriting] = useState(false);
   const again = useRef<number | undefined>(undefined);
 
-  const ask: Ask = useCallback((cmd, body) => wireRef.current?.request(cmd, body) ?? Promise.resolve({ ok: false, error: "offline" }), []);
+  const dropModels = useCallback((ids: string[]) => {
+    if (!ids.length) return;
+    setModels((prev) => {
+      const next = { ...prev };
+      for (const id of ids) delete next[id];
+      return next;
+    });
+  }, []);
 
   const refresh = useCallback(async () => {
-    const r = await ask("brains_get");
-    if (Array.isArray((r as unknown as BrainsDetail).catalog)) {
-      const d = r as unknown as BrainsDetail;
-      setDetail(d);
-      if (d.summary) setSummary(d.summary);
+    clearTimeout(again.current);
+    const wire = wireRef.current;
+    if (wire?.status !== "open") return;
+    const r = await reads.detail((cmd) => wire.request(cmd));
+    if (!r) return;
+    const d = asDetail(r);
+    if (!d) {
+      setReadError("Couldn't read the current settings. " + errorText(String(r.error ?? "")));
+      return;
     }
-  }, [ask]);
+    setReadError("");
+    dropModels(reads.sync(d));
+    setDetail(d);
+    if (d.summary) setSummary(d.summary);
+  }, [dropModels, reads]);
   const refreshSoon = useCallback(() => {
     if (again.current) clearTimeout(again.current);
     again.current = window.setTimeout(() => void refresh(), 250);
   }, [refresh]);
 
+  const ask: Ask = useCallback(async (cmd, body) => {
+    const wire = wireRef.current;
+    if (!wire) return { ok: false, error: "offline" };
+    const reply = await wire.request(cmd, body);
+    if (wireRef.current !== wire) return { ok: false, error: "disconnected" };
+    if (["key_save", "key_remove", "custom_save", "custom_remove"].includes(cmd)) {
+      const uncertain = !reply.ok && ["timeout", "disconnected", "failed", "store_failed"].includes(reply.error ?? "");
+      if (reply.ok || uncertain) {
+        const pid = reply.provider ?? body?.provider ?? (body?.endpoint as { id?: string } | undefined)?.id;
+        if (typeof pid === "string") {
+          reads.invalidate(pid);
+          dropModels([pid]);
+        }
+        if (uncertain && wire.status === "open") refreshSoon();
+      }
+    }
+    return reply;
+  }, [dropModels, reads, refreshSoon]);
+
   const loadModels = useCallback(async (pid: string, fresh = false): Promise<ModelsResult | null> => {
-    if (!fresh && asked.current.has(pid)) return null;
-    asked.current.add(pid);
-    const r = await ask("models_list", { provider: pid, refresh: fresh });
-    if (!Array.isArray((r as unknown as ModelsResult).models)) { asked.current.delete(pid); return null; }
-    const m = r as unknown as ModelsResult;
-    setModels((prev) => ({ ...prev, [pid]: m }));
+    const m = await reads.models(ask, pid, fresh);
+    if (m) setModels((prev) => prev[pid] === m ? prev : { ...prev, [pid]: m });
     return m;
-  }, [ask]);
+  }, [ask, reads]);
 
   useEffect(() => {
     const w = new KeysWire(tauriDeps());
     wireRef.current = w;
     const offs = [
-      w.on("status", setStatus),
+      w.on("writing", setWriting),
+      w.on("status", (s) => {
+        if (s !== "open") {
+          clearTimeout(again.current);
+          reads.reset();
+          setModels({}); setDetail(null); setSummary(null); setProblems([]); setReadError("");
+        }
+        setStatus(s);
+      }),
       w.on("hello", (h) => {
         if (h.brains) setSummary(h.brains);
         setProblems(Array.isArray(h.problems) ? h.problems : []);
-        asked.current.clear(); // a core that restarted: its lists afresh
         setRestarting(null);
         void refresh();
       }),
@@ -92,8 +132,11 @@ export function KeysApp() {
       w.on("problems", setProblems),
     ];
     w.start();
-    return () => { offs.forEach((f) => f()); w.stop(); if (wireRef.current === w) wireRef.current = null; };
-  }, [refresh, refreshSoon]);
+    return () => {
+      clearTimeout(again.current); reads.reset();
+      offs.forEach((f) => f()); w.stop(); if (wireRef.current === w) wireRef.current = null;
+    };
+  }, [reads, refresh, refreshSoon]);
 
   // Each provider the roles use, or that has a key: its models, for the menus.
   useEffect(() => { for (const pid of providersInUse(detail)) void loadModels(pid); }, [detail, loadModels]);
@@ -102,7 +145,16 @@ export function KeysApp() {
   useEffect(() => {
     if (!inTauri) return;
     const t = window.setTimeout(async () => {
-      try { const { getCurrentWindow } = await import("@tauri-apps/api/window"); const w = getCurrentWindow(); await w.show(); await w.setFocus(); } catch { /* the shell shows it */ }
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        if (await invoke("show_keys") !== false) return;
+      } catch { /* Older shells only have the window commands. */ }
+      try {
+        const { getCurrentWindow } = await import("@tauri-apps/api/window");
+        const w = getCurrentWindow();
+        await w.show();
+        await w.setFocus();
+      } catch { /* the shell also has a delayed fallback */ }
     }, 60);
     const onKey = async (e: KeyboardEvent) => {
       if (e.key.toLowerCase() === "w" && e.metaKey && !e.shiftKey && !e.altKey && !e.ctrlKey) {
@@ -133,10 +185,12 @@ export function KeysApp() {
       </header>
       <main className="kx-main">
         <StatusBanner status={status} />
+        {["connecting", "no_link", "no_core"].includes(status) &&
+          <button className="kx-link" onClick={() => { wireRef.current?.stop(); wireRef.current?.start(); }}>Retry connection</button>}
         {live && summary?.restart_needed && (
           <div className="kx-banner warn" role="status">
             <div><b>Restart NEO to switch the voice.</b> The voice reads its key when NEO starts.</div>
-            <button className="kx-btn primary" onClick={() => void restart()}>Restart NEO</button>
+            <button className="kx-btn primary" disabled={writing} onClick={() => void restart()}>Restart NEO</button>
           </div>
         )}
         <Line msg={restarting} />
@@ -153,7 +207,12 @@ export function KeysApp() {
           </div>
         )}
         {live && problems.filter((p) => !(quick && /^NEO has no AI model yet\b/.test(p))).slice(0, 4).map((p) => <div key={p} className="kx-problem">{p}</div>)}
-        {live && !detail && <div className="kx-loading">Reading NEO's brains…</div>}
+        {live && readError && <div className="kx-banner bad" role="alert">
+          <div>{readError}</div>
+          <button className="kx-btn" onClick={() => void refresh()}>Retry</button>
+        </div>}
+        {live && !detail && !readError && <div className="kx-loading">Reading NEO's brains…</div>}
+        <fieldset className="kx-controls" disabled={!!readError || writing}>
         {live && detail && quick && <QuickStart detail={detail} ask={ask} refresh={refresh} loadModels={loadModels} onSkip={() => setMode("all")} />}
         {live && detail && !quick && (
           <>
@@ -164,6 +223,7 @@ export function KeysApp() {
             <Spending detail={detail} ask={ask} refresh={refresh} />
           </>
         )}
+        </fieldset>
         <footer className="kx-foot">
           <p>Keys are kept in ~/.neo/api_keys.json, readable only by your Mac account, and sent only to the provider you picked.</p>
           {inTauri && (
@@ -207,10 +267,12 @@ function StatusBanner({ status }: { status: WireStatus }) {
 function QuickStart({ detail, ask, refresh, loadModels, onSkip }: { detail: BrainsDetail; ask: Ask; refresh: () => Promise<void>; loadModels: (pid: string, fresh?: boolean) => Promise<ModelsResult | null>; onSkip: () => void }) {
   const [pick, setPick] = useState("gemini");
   const [done, setDone] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   return (
     <section className="kx-section kx-quick" aria-labelledby="kx-quick-h">
       <h2 id="kx-quick-h">Give NEO a brain</h2>
       <p className="kx-lead">Pick a provider and paste its key. NEO checks it and sets it up for tasks, quick replies and looking at the screen.</p>
+      <fieldset className="kx-controls" disabled={busy}>
       <div className="kx-cards" role="radiogroup" aria-label="Provider">
         {QUICK.map((c) => (
           <button key={c.id} role="radio" aria-checked={pick === c.id} className={"kx-card" + (pick === c.id ? " on" : "")} onClick={() => { setPick(c.id); setDone(null); }}>
@@ -225,19 +287,22 @@ function QuickStart({ detail, ask, refresh, loadModels, onSkip }: { detail: Brai
           <button className="kx-btn primary" onClick={onSkip}>See all settings</button>
         </div>
       ) : pick === "this_mac" ? (
-        <ThisMac detail={detail} ask={ask} refresh={refresh} onDone={setDone} />
+        <ThisMac detail={detail} ask={ask} refresh={refresh} onDone={setDone} busy={busy} setBusy={setBusy} />
       ) : (
-        <QuickKey key={pick} pid={pick} ask={ask} refresh={refresh} loadModels={loadModels} onDone={setDone} />
+        <QuickKey key={pick} pid={pick} ask={ask} refresh={refresh} loadModels={loadModels} onDone={setDone} busy={busy} setBusy={setBusy} />
       )}
       <button className="kx-link kx-skip" onClick={onSkip}>Show all settings</button>
+      </fieldset>
     </section>
   );
 }
 
-function QuickKey({ pid, ask, refresh, loadModels, onDone }: { pid: string; ask: Ask; refresh: () => Promise<void>; loadModels: (pid: string, fresh?: boolean) => Promise<ModelsResult | null>; onDone: (text: string) => void }) {
+type SetupLock = { busy: boolean; setBusy: (busy: boolean) => void };
+
+function QuickKey({ pid, ask, refresh, loadModels, onDone, busy, setBusy }: SetupLock & { pid: string; ask: Ask; refresh: () => Promise<void>; loadModels: (pid: string, fresh?: boolean) => Promise<ModelsResult | null>; onDone: (text: string) => void }) {
   const p = show(pid);
   const [value, setValue] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [saved, setSaved] = useState(false);
   const [msg, setMsg] = useState<Msg>(null);
   const [choose, setChoose] = useState<ModelEntry[] | null>(null); // OpenRouter: the user picks a model
   const [chosen, setChosen] = useState("");
@@ -245,28 +310,53 @@ function QuickKey({ pid, ask, refresh, loadModels, onDone }: { pid: string; ask:
 
   const finish = async (plan: Record<string, unknown>) => {
     const r = await ask("brains_set", plan);
-    if (!r.ok) { setMsg({ tone: "bad", text: rolesErrorText(String(r.error ?? ""), r.field as string | undefined, r.message as string | undefined) }); return; }
+    if (!r.ok) { setMsg({ tone: "bad", text: "Key saved. " + rolesErrorText(String(r.error ?? ""), r.field as string | undefined, r.message as string | undefined) }); return; }
     await refresh();
+    if (Array.isArray(r.shadowed) && r.shadowed.length) {
+      onDone("Saved. Environment variables still control some roles. Check all settings to see the active models.");
+      return;
+    }
     const warn = Array.isArray(r.warnings) && r.warnings.length ? ` ${(r.warnings as string[]).join(". ")}.` : "";
     onDone(`${p?.short ?? pid} is NEO's brain now.${warn}`);
   };
 
   const connect = async () => {
-    const c = cleanKey(value);
-    if (!c.ok) { setMsg({ tone: "bad", text: c.problem }); return; }
-    setValue(""); // dropped from the page as it goes
+    if (busy) return;
     setBusy(true);
-    setMsg({ tone: "info", text: "Checking the key…" });
     try {
-      const r = await ask("key_save", { provider: pid, key: c.key, test: true });
-      if (!r.ok) { setMsg({ tone: "bad", text: errorText(String(r.error ?? ""), r.message as string | undefined) }); return; }
+      if (!saved) {
+        const c = cleanKey(value);
+        if (!c.ok) { setMsg({ tone: "bad", text: c.problem }); return; }
+        setValue(""); // dropped from the page as it goes
+        setMsg({ tone: "info", text: "Checking the key…" });
+        const r = await ask("key_save", { provider: pid, key: c.key, test: true });
+        if (!r.ok) { setMsg({ tone: "bad", text: keySaveError(r) }); return; }
+        if (r.shadowed_by === "env") {
+          await refresh();
+          onDone("Key saved. The environment key is still active, so NEO left the roles unchanged.");
+          return;
+        }
+        setSaved(true);
+        if (typeof r.warning === "string" && r.warning) {
+          setMsg({ tone: "info", text: "Key saved. " + r.warning });
+          return;
+        }
+      }
       setMsg({ tone: "info", text: "Key saved. Setting up…" });
       const m = await loadModels(pid, true);
-      const plan = quickSetup(pid, m?.defaults);
+      if (!m?.ok) {
+        setMsg({ tone: "bad", text: "Key saved. NEO couldn't load the provider's models. Retry setup or choose a different provider." });
+        return;
+      }
+      const plan = quickSetup(pid, m.defaults, m.models);
       if (plan) { await finish(plan); return; }
-      const fits = (m?.models ?? []).filter((x) => x.tools);
-      setChoose(fits.length ? fits : m?.models ?? []);
-      setChosen((fits[0] ?? m?.models?.[0])?.id ?? "");
+      const fits = m.models.filter((x) => x.tools && !x.eyes_only);
+      if (!fits.length) {
+        setMsg({ tone: "bad", text: "Key saved. This provider listed no models that can call tools. Choose another provider for the Brain." });
+        return;
+      }
+      setChoose(fits);
+      setChosen(fits[0].id);
       setMsg({ tone: "info", text: "Key saved. Pick the model NEO should use." });
     } finally {
       setBusy(false);
@@ -283,7 +373,6 @@ function QuickKey({ pid, ask, refresh, loadModels, onDone }: { pid: string; ask:
             {choose.map((x) => <option key={x.id} value={x.id}>{x.label}{x.sees ? "" : " · text only"}{x.tools ? "" : " · no tools"}</option>)}
           </select>
         </label>
-        {!choose.length && <div className="kx-dim">The list didn't come. Type a model id under all settings.</div>}
         <div className="kx-row-btns">
           <button className="kx-btn primary" disabled={!model || busy} onClick={() => { if (model) { setBusy(true); void finish(quickSetupWith(pid, model)).finally(() => setBusy(false)); } }}>Use this model</button>
         </div>
@@ -291,6 +380,15 @@ function QuickKey({ pid, ask, refresh, loadModels, onDone }: { pid: string; ask:
       </div>
     );
   }
+  if (saved) return (
+    <div className="kx-panel">
+      <Line msg={msg} />
+      {!busy && <div className="kx-row-btns">
+        <button className="kx-btn primary" onClick={() => void connect()}>Retry setup</button>
+        <button className="kx-btn" onClick={() => { setSaved(false); setMsg(null); }}>Use a different key</button>
+      </div>}
+    </div>
+  );
   return (
     <form className="kx-panel" onSubmit={(e) => { e.preventDefault(); void connect(); }}>
       <label className="kx-field">
@@ -314,38 +412,51 @@ const MAC_SPOTS = [
   { template: "lmstudio", label: "LM Studio", base: "http://localhost:1234/v1" },
 ] as const;
 
-function ThisMac({ detail, ask, refresh, onDone }: { detail: BrainsDetail; ask: Ask; refresh: () => Promise<void>; onDone: (text: string) => void }) {
+function ThisMac({ detail, ask, refresh, onDone, busy, setBusy }: SetupLock & { detail: BrainsDetail; ask: Ask; refresh: () => Promise<void>; onDone: (text: string) => void }) {
   const [found, setFound] = useState<Record<string, ModelEntry[] | false | null>>({});
   const [neo, setNeo] = useState<boolean | null>(null);
   const [chosen, setChosen] = useState<Record<string, string>>({});
   const [msg, setMsg] = useState<Msg>(null);
-  const [busy, setBusy] = useState(false);
+  const lookup = useRef(0);
   const known = useRef(detail);
   known.current = detail;
   const base = (t: string, fallback: string) => templates(known.current).find((x) => x.id === t)?.base_url || fallback;
 
   // What answers here: NEO's own model, Ollama, LM Studio (each asked on this Mac only).
   const look = useCallback(async () => {
+    const id = ++lookup.current;
     setFound({}); setNeo(null);
     const local = await ask("key_test", { provider: "local" });
+    if (lookup.current !== id) return;
     setNeo(!!local.ok);
     for (const s of MAC_SPOTS) {
       const t = templates(known.current).find((x) => x.id === s.template);
       const form = { ...formFromTemplate(t), base_url: t?.base_url || s.base, label: s.label };
       const r = await ask("models_list", { provider: "custom", endpoint: endpointBody(form, { forProbe: true }), refresh: true });
+      if (lookup.current !== id) return;
       const list = r.ok && Array.isArray(r.models) ? (r.models as ModelEntry[]) : false;
       setFound((f) => ({ ...f, [s.template]: list }));
-      if (list && list[0]) setChosen((c) => ({ ...c, [s.template]: c[s.template] ?? list[0].id }));
+      if (list && list[0]) setChosen((c) => ({ ...c, [s.template]: list.some((m) => m.id === c[s.template]) ? c[s.template] : list[0].id }));
     }
   }, [ask]);
-  useEffect(() => { void look(); }, [look]);
+  useEffect(() => { void look(); return () => { lookup.current++; }; }, [look]);
 
   const use = async (template: string, label: string, url: string) => {
     const model = chosen[template];
-    if (!model) return;
+    const items = found[template];
+    const entry = items ? items.find((m) => m.id === model) : undefined;
+    if (!entry?.tools || entry.eyes_only) {
+      setMsg({ tone: "bad", text: "Pick an available model that can call tools." });
+      return;
+    }
     setBusy(true);
     try {
       const form: EndpointForm = { ...formFromTemplate(templates(detail).find((x) => x.id === template)), label, base_url: url, model };
+      if (!form.tools) {
+        setMsg({ tone: "bad", text: "This endpoint doesn't support tools. Choose another for the Brain." });
+        return;
+      }
+      form.vision = form.vision && entry.sees;
       const r = await ask("custom_save", { endpoint: endpointBody(form) });
       if (!r.ok || typeof r.provider !== "string") { setMsg({ tone: "bad", text: errorText(String(r.error ?? "")) }); return; }
       const s = await ask("brains_set", quickSetupWith(r.provider, { id: model, sees: form.vision, tools: form.tools }));
@@ -403,26 +514,50 @@ function Roles({ detail, summary, models, ask, loadModels, refresh }: {
   detail: BrainsDetail; summary: BrainsSummary | null; models: Record<string, ModelsResult>; ask: Ask;
   loadModels: (pid: string, fresh?: boolean) => Promise<ModelsResult | null>; refresh: () => Promise<void>;
 }) {
-  const [edits, setEdits] = useState<RoleForm | null>(null);
+  const [edits, setEdits] = useState<Partial<RoleForm>>({});
+  const [pending, setPending] = useState<Partial<Record<Role, string>>>({});
+  const picks = useRef<Partial<Record<Role, symbol>>>({});
+  const latest = useRef(detail);
+  latest.current = detail;
   const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState(false);
-  const form = edits ?? formFrom(detail);
+  const form = useMemo(() => ({ ...formFrom(detail), ...edits }), [detail, edits]);
   const changes = useMemo(() => rolesChanges(form, detail), [form, detail]);
   const dirty = Object.keys(changes).length > 0;
   // (functional: a provider pick waits for its model list, and must not undo a change made meanwhile)
-  const set = (patch: Partial<RoleForm>) => { setEdits((prev) => ({ ...(prev ?? formFrom(detail)), ...patch })); setMsg(null); };
+  const set = (patch: Partial<RoleForm>) => { setEdits((prev) => ({ ...prev, ...patch })); setMsg(null); };
+  const waiting = Object.values(pending).some(Boolean);
+  const switchProvider = async (role: Role, pid: string) => {
+    const marker = picks.current[role] = Symbol();
+    setPending((prev) => ({ ...prev, [role]: pid }));
+    setMsg(null);
+    if (!pid) { set({ [FIELD[role]]: "" }); return; }
+    const list = models[pid]?.ok ? models[pid] : await loadModels(pid);
+    if (picks.current[role] !== marker) return;
+    setPending((prev) => ({ ...prev, [role]: undefined }));
+    const ref = list ? rolePick(pid, role, list, latest.current) : null;
+    const label = show(pid)?.short ?? latest.current.custom.find((cp) => cp.id === pid)?.label ?? "This provider";
+    if (!ref) {
+      setMsg({ tone: "bad", text: !list?.ok
+        ? "Couldn't load models for " + label + ". Try selecting the provider again."
+        : label + " has no available model for this role. Your previous choice is unchanged." });
+      return;
+    }
+    set({ [FIELD[role]]: ref });
+    if (!list?.ok) setMsg({ tone: "info", text: "Couldn't load the live model list. Showing built-in choices for " + label + "." });
+  };
 
   const save = async () => {
     setBusy(true);
     try {
       const r = await ask("brains_set", changes);
       if (!r.ok) { setMsg({ tone: "bad", text: rolesErrorText(String(r.error ?? ""), r.field as string | undefined, r.message as string | undefined) }); return; }
-      setEdits(null);
       const notes: string[] = [];
       if (Array.isArray(r.warnings)) notes.push(...(r.warnings as string[]));
       if (Array.isArray(r.shadowed) && r.shadowed.length) notes.push(`${(r.shadowed as string[]).map((f) => `NEO_${f.toUpperCase()}`).join(", ")} in the environment still wins`);
       setMsg({ tone: notes.length ? "info" : "ok", text: notes.length ? `Saved. ${notes.join(". ")}.` : "Saved." });
       await refresh();
+      setEdits({});
     } finally { setBusy(false); }
   };
 
@@ -434,8 +569,11 @@ function Roles({ detail, summary, models, ask, loadModels, refresh }: {
   return (
     <section className="kx-section" aria-labelledby="kx-roles-h">
       <h2 id="kx-roles-h">Your brain</h2>
+      <fieldset className="kx-controls" disabled={busy}>
       {(["brain", "quick", "eyes"] as Role[]).map((role) => (
-        <RoleRow key={role} role={role} form={form} detail={detail} summary={summary} models={models} loadModels={loadModels} onPick={(ref) => set({ [FIELD[role]]: ref } as Partial<RoleForm>)} />
+        <RoleRow key={role} role={role} form={form} detail={detail} summary={summary} models={models}
+          pending={pending[role]} pickProvider={(pid) => void switchProvider(role, pid)}
+          onPick={(ref) => set({ [FIELD[role]]: ref })} />
       ))}
       <div className="kx-subrow">
         <div className="kx-subrow-h">Backups</div>
@@ -463,17 +601,18 @@ function Roles({ detail, summary, models, ask, loadModels, refresh }: {
         {detail.cloud_eyes.source === "env" && <div className="kx-dim">NEO_CLOUD_EYES in the environment wins over this.</div>}
       </div>
       <div className="kx-row-btns">
-        <button className="kx-btn primary" disabled={!dirty || busy} onClick={() => void save()}>{busy ? "Saving…" : "Save"}</button>
-        {dirty && <button className="kx-btn" onClick={() => { setEdits(null); setMsg(null); }} disabled={busy}>Undo changes</button>}
+        <button className="kx-btn primary" disabled={!dirty || waiting || busy} onClick={() => void save()}>{busy ? "Saving…" : "Save"}</button>
+        {(dirty || waiting) && <button className="kx-btn" onClick={() => { picks.current = {}; setPending({}); setEdits({}); setMsg(null); }} disabled={busy}>Undo changes</button>}
       </div>
+      </fieldset>
       <Line msg={msg} />
     </section>
   );
 }
 
-function RoleRow({ role, form, detail, summary, models, loadModels, onPick }: {
+function RoleRow({ role, form, detail, summary, models, pending, pickProvider, onPick }: {
   role: Role; form: RoleForm; detail: BrainsDetail; summary: BrainsSummary | null; models: Record<string, ModelsResult>;
-  loadModels: (pid: string, fresh?: boolean) => Promise<ModelsResult | null>; onPick: (ref: string) => void;
+  pending?: string; pickProvider: (pid: string) => void; onPick: (ref: string) => void;
 }) {
   const field = FIELD[role];
   const value = (form as unknown as Record<string, string>)[field] ?? "";
@@ -484,20 +623,6 @@ function RoleRow({ role, form, detail, summary, models, loadModels, onPick }: {
   const picked = options.find((o) => o.ref === value);
   const rd = detail.roles[field];
   const live = role === "brain" ? summary?.brain : role === "quick" ? summary?.quick : summary?.eyes;
-  const [loading, setLoading] = useState(false);
-
-  const pickProvider = async (pid: string) => {
-    if (!pid) { onPick(""); return; }
-    setLoading(true);
-    try {
-      const list = models[pid] ?? (await loadModels(pid, true)) ?? undefined;
-      const want = list?.defaults?.[role] ?? (role === "eyes" ? list?.defaults?.brain : undefined);
-      const opts = modelOptions(pid, role, list, null, detail);
-      // No list at all (the core away): the provider's own default model, where it has one.
-      const ref = (want && opts.some((o) => o.ref === want) ? want : opts[0]?.ref) ?? (pid === "openrouter" ? "" : refFor(pid, null));
-      if (ref) onPick(ref);
-    } finally { setLoading(false); }
-  };
 
   const title = role === "brain" ? "Brain" : role === "quick" ? "Quick replies" : "Eyes";
   const what = role === "brain" ? "Tasks on your Mac, with tools" : role === "quick" ? "Chat, summaries, memory, dictation" : "Steps that look at the screen or a photo";
@@ -508,25 +633,25 @@ function RoleRow({ role, form, detail, summary, models, loadModels, onPick }: {
         <div className="kx-dim">{what}</div>
       </div>
       <div className="kx-role-pick">
-        <select aria-label={`${title}: provider`} value={provider} onChange={(e) => void pickProvider(e.target.value)} disabled={loading}>
+        <select aria-label={`${title}: provider`} value={pending || provider} onChange={(e) => pickProvider(e.target.value)}>
           {role === "eyes" && <option value="">Same as Brain</option>}
           {!known && provider && <option value={provider}>{show(provider)?.short ?? provider} (not set up)</option>}
           {!provider && role !== "eyes" && <option value="">Pick a provider</option>}
           {choices.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
         </select>
-        {provider && (
-          <select aria-label={`${title}: model`} value={value} onChange={(e) => onPick(e.target.value)} disabled={loading}>
+        {pending ? <span className="kx-dim" role="status">Loading models…</span> : provider && (
+          <select aria-label={`${title}: model`} value={value} onChange={(e) => onPick(e.target.value)} disabled={!known}>
             {options.map((o) => <option key={o.ref} value={o.ref}>{o.label}</option>)}
           </select>
         )}
       </div>
-      <div className="kx-role-meta">
+      {!pending && <div className="kx-role-meta">
         {provider && <Badges items={badges(provider, picked, detail)} />}
         {live && value === (detail.roles[field]?.ref ?? "") && live.ref && !live.ok && <span className="kx-badge bad">Can't answer now</span>}
         {rd && !rd.valid && <span className="kx-warn">{`NEO_${field.toUpperCase()}`} isn't a brain NEO knows{rd.typed ? ` (${rd.typed})` : ""}.</span>}
         {rd?.source === "env" && <span className="kx-dim">NEO_{field.toUpperCase()} in the environment wins over this.</span>}
         {role === "quick" && picked && badges(provider, picked, detail).includes("Paid") && <span className="kx-dim">Paid: every summary and memory note costs a little. A cheap model suits this.</span>}
-      </div>
+      </div>}
     </div>
   );
 }
@@ -549,13 +674,15 @@ function ProviderRow({ pid, detail, ask, refresh, loadModels }: { pid: string; d
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState("");
   const [extra, setExtra] = useState("");
+  const [clearExtra, setClearExtra] = useState(false);
+  const savedExtra = entry?.saved_extra ?? (entry?.source === "saved" ? entry?.extra ?? 0 : 0);
   const [busy, setBusy] = useState<null | "test" | "save" | "remove">(null);
   const [sure, setSure] = useState(false);
   const [msg, setMsg] = useState<Msg>(null);
   const shape = hint(pid, value);
   const shadow = shadowNote(entry, env);
   const badge = costBadge(p.cost);
-  const close = () => { setOpen(false); setValue(""); setExtra(""); };
+  const close = () => { setOpen(false); setValue(""); setExtra(""); setClearExtra(false); setMsg(null); };
 
   const test = async () => {
     setBusy("test"); setMsg({ tone: "info", text: "Testing…" });
@@ -574,21 +701,23 @@ function ProviderRow({ pid, detail, ask, refresh, loadModels }: { pid: string; d
   const save = async () => {
     const c = cleanKey(value);
     if (!c.ok) { setMsg({ tone: "bad", text: c.problem }); return; }
-    const more = pid === "gemini" ? extra.split(",").map((x) => x.trim()).filter(Boolean) : [];
-    for (const m of more) { const e = cleanKey(m); if (!e.ok) { setMsg({ tone: "bad", text: `Extra key: ${e.problem}` }); return; } }
+    const rotation = pid === "gemini" ? rotationKeys(extra, clearExtra) : {};
+    if ("problem" in rotation) { setMsg({ tone: "bad", text: rotation.problem }); return; }
     setValue(""); setExtra(""); // dropped from the page as they go
+    setClearExtra(false);
     setBusy("save"); setMsg({ tone: "info", text: "Checking and saving…" });
     try {
-      const r = await ask("key_save", { provider: pid, key: c.key, ...(more.length ? { extra: more } : {}), test: true });
-      if (!r.ok) { setMsg({ tone: "bad", text: errorText(String(r.error ?? ""), r.message as string | undefined) }); return; }
+      const r = await ask("key_save", { provider: pid, key: c.key, ...rotation, test: true });
+      if (!r.ok) { setMsg({ tone: "bad", text: keySaveError(r) }); return; }
       const k = r.key as { last4?: string | null } | undefined;
       const parts = [`Saved ••••${k?.last4 ?? ""}.`];
       if (r.shadowed_by === "env") parts.push(`The ${env ?? "environment"} variable still wins over it.`);
+      if (typeof r.warning === "string" && r.warning) parts.push(r.warning);
       if (typeof r.daily_budget === "number") parts.push(`NEO spends at most $${r.daily_budget.toFixed(2)} a day on it (Spending, below).`);
-      setMsg({ tone: "ok", text: parts.join(" ") });
+      setMsg({ tone: r.warning || r.shadowed_by ? "info" : "ok", text: parts.join(" ") });
       setOpen(false);
       await refresh();
-      void loadModels(pid, true);
+      void loadModels(pid);
     } finally { setBusy(null); }
   };
 
@@ -611,14 +740,15 @@ function ProviderRow({ pid, detail, ask, refresh, loadModels }: { pid: string; d
           <span className={`kx-badge ${badge.tone}`}>{badge.text}</span>
         </div>
         <div className="kx-prov-btns">
-          {entry?.set && <button className="kx-btn sm" onClick={() => void test()} disabled={!!busy}>{busy === "test" ? "Testing…" : "Test"}</button>}
-          <button className="kx-btn sm" onClick={() => (open ? close() : setOpen(true))} disabled={!!busy}>{open ? "Cancel" : entry?.set ? "Replace" : "Add key"}</button>
-          {entry?.source === "saved" && !sure && <button className="kx-btn sm danger" onClick={() => setSure(true)} disabled={!!busy}>Remove</button>}
-          {sure && <><button className="kx-btn sm danger-fill" onClick={() => void remove()}>Remove key</button><button className="kx-btn sm" onClick={() => setSure(false)}>Keep</button></>}
+          {entry?.set && !open && !sure && <button className="kx-btn sm" onClick={() => void test()} disabled={!!busy}>{busy === "test" ? "Testing…" : "Test"}</button>}
+          {!sure && <button className="kx-btn sm" onClick={() => { if (open) close(); else { setMsg(null); setOpen(true); } }} disabled={!!busy}>{open ? "Cancel" : entry?.set ? "Replace" : "Add key"}</button>}
+          {hasSavedKey(entry) && !open && !sure && <button className="kx-btn sm danger" onClick={() => setSure(true)} disabled={!!busy}>Remove</button>}
+          {sure && <><button className="kx-btn sm danger-fill" disabled={!!busy} onClick={() => void remove()}>Remove saved key</button><button className="kx-btn sm" onClick={() => setSure(false)}>Keep</button></>}
         </div>
       </div>
       <div className="kx-prov-status">
         <span className={entry?.set ? "kx-set" : "kx-dim"}>{sourceText(entry)}</span>
+        {pid === "gemini" && !!entry?.extra && <span className="kx-dim"> · {entry.extra} extra {entry.extra === 1 ? "key" : "keys"} in rotation</span>}
         {entry?.set && (entry.also?.length ?? 0) > 0 && <span className="kx-dim"> · also in {entry.also!.map((a) => (a === "saved" ? "NEO" : a === "env" ? "the environment" : a === "dotenv" ? "~/.neo/.env" : "the checkout's .env")).join(", ")}</span>}
       </div>
       <div className="kx-dim kx-blurb">{p.blurb}</div>
@@ -627,7 +757,7 @@ function ProviderRow({ pid, detail, ask, refresh, loadModels }: { pid: string; d
         <form className="kx-panel" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <label className="kx-field">
             <span>{entry?.set ? "New key" : "Key"}</span>
-            <input type="password" autoFocus value={value} onChange={(e) => setValue(e.target.value)} placeholder={`${p.keyHint}…`} {...SECRET_INPUT} />
+            <input type="password" autoFocus disabled={!!busy} value={value} onChange={(e) => { setValue(e.target.value); setMsg(null); }} placeholder={`${p.keyHint}…`} {...SECRET_INPUT} />
           </label>
           <div className="kx-hintrow">
             <KeyLink url={p.keyUrl} />
@@ -635,15 +765,18 @@ function ProviderRow({ pid, detail, ask, refresh, loadModels }: { pid: string; d
           </div>
           {pid === "gemini" && (
             <details className="kx-adv">
-              <summary>Extra keys (advanced)</summary>
+              <summary>Extra keys{savedExtra > 0 && " (" + savedExtra + " saved)"}</summary>
+              {savedExtra > 0 && <div className="kx-dim">Leave blank to keep the saved extras. Enter a list to replace them.</div>}
               <label className="kx-field">
-                <span>More Gemini keys, separated by commas: NEO moves to the next when one runs out of free quota</span>
-                <input type="password" value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="AIza…, AIza…" {...SECRET_INPUT} />
+                <span>Up to 10 more Gemini keys, separated by commas</span>
+                <input type="password" disabled={!!busy || clearExtra} value={extra} onChange={(e) => { setExtra(e.target.value); setMsg(null); }} placeholder="AIza…, AIza…" {...SECRET_INPUT} />
               </label>
+              {savedExtra > 0 && <label><input type="checkbox" checked={clearExtra} disabled={!!busy}
+                onChange={(e) => { setClearExtra(e.target.checked); setExtra(""); setMsg(null); }} /> Remove all saved extras when I save</label>}
             </details>
           )}
           <div className="kx-row-btns">
-            <button type="button" className="kx-btn" onClick={() => void test()} disabled={!!busy || !value.trim()}>Test</button>
+            <button type="button" className="kx-btn" onClick={() => void test()} disabled={!!busy || !value.trim()}>Test primary key</button>
             <button type="submit" className="kx-btn primary" disabled={!!busy || !value.trim()}>{busy === "save" ? "Saving…" : "Save"}</button>
           </div>
         </form>
@@ -661,7 +794,9 @@ function Endpoints({ detail, ask, refresh, loadModels }: { detail: BrainsDetail;
     <section className="kx-section" aria-labelledby="kx-ep-h">
       <h2 id="kx-ep-h">Other endpoint (OpenAI-compatible)</h2>
       <p className="kx-lead">xAI, DeepSeek, Mistral, Together, Ollama, LM Studio, or any server that speaks OpenAI's API.</p>
-      {detail.custom.map((cp) => <EndpointRow key={cp.id} cp={cp} detail={detail} ask={ask} refresh={refresh} onEdit={() => setEditing(formFromEndpoint(cp))} />)}
+      <fieldset className="kx-controls" disabled={!!editing}>
+        {detail.custom.map((cp) => <EndpointRow key={cp.id} cp={cp} detail={detail} ask={ask} refresh={refresh} onEdit={() => setEditing(formFromEndpoint(cp))} />)}
+      </fieldset>
       {editing ? (
         <EndpointEditor key={editing.id ?? "new"} start={editing} detail={detail} ask={ask} refresh={refresh} loadModels={loadModels} onClose={() => setEditing(null)} />
       ) : (
@@ -688,7 +823,7 @@ function EndpointRow({ cp, detail, ask, refresh, onEdit }: { cp: CustomEndpoint;
           {cp.saved !== false && <button className="kx-btn sm" onClick={onEdit} disabled={busy}>Edit</button>}
           {cp.saved !== false && !sure && <button className="kx-btn sm danger" onClick={() => setSure(true)} disabled={busy}>Remove</button>}
           {sure && <>
-            <button className="kx-btn sm danger-fill" onClick={async () => { setSure(false); setBusy(true); const r = await ask("custom_remove", { provider: cp.id }); setBusy(false); if (!r.ok) setMsg({ tone: "bad", text: errorText(String(r.error ?? "")) }); else await refresh(); }}>Remove endpoint</button>
+            <button className="kx-btn sm danger-fill" disabled={busy} onClick={async () => { setSure(false); setBusy(true); const r = await ask("custom_remove", { provider: cp.id }); if (!r.ok) setMsg({ tone: "bad", text: errorText(String(r.error ?? "")) }); else await refresh(); setBusy(false); }}>Remove endpoint</button>
             <button className="kx-btn sm" onClick={() => setSure(false)}>Keep</button>
           </>}
         </div>
@@ -709,9 +844,15 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
   const t = templates(detail).find((x) => x.id === f.template);
   const local = onThisMac(f.base_url);
   const problem = endpointProblem(f);
+  const probeProblem = endpointProblem({ ...f, model: f.model.trim() || "probe", label: f.label.trim() || "Endpoint" });
   const retype = keyMustBeRetyped(f, detail) && !key.trim(); // (its saved key never follows a new host)
   const keyHintText = t?.key_hint ? hint(`custom:${t.id}`, key) : null;
-  const edit = (patch: Partial<EndpointForm>) => { setF((x) => ({ ...x, ...patch })); setMsg(null); };
+  const edit = (patch: Partial<EndpointForm>) => {
+    const changesTarget = patch.base_url !== undefined || patch.template !== undefined;
+    if (changesTarget) { setKey(""); setList([]); }
+    setF((x) => ({ ...x, ...patch }));
+    setMsg(changesTarget && key ? { tone: "info", text: "The endpoint changed. Paste the key for this address." } : null);
+  };
   const keyBody = (): { key?: string } | null => {
     if (!key.trim()) return {};
     const c = cleanKey(key);
@@ -720,6 +861,7 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
   };
 
   const test = async () => {
+    if (probeProblem || retype || busy) return;
     const k = keyBody();
     if (!k) return;
     setBusy("test"); setMsg({ tone: "info", text: "Testing…" });
@@ -731,11 +873,13 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
       setMsg({ tone: r.ok ? "ok" : "bad", text: testText(r) });
       if (r.ok) {
         const m = await ask("models_list", { provider, endpoint, refresh: true, ...k });
-        if (Array.isArray(m.models)) setList(m.models as ModelEntry[]);
+        if (m.ok && Array.isArray(m.models)) setList(m.models as ModelEntry[]);
+        else setMsg({ tone: "info", text: "The key works, but the model list is unavailable. Type the model ID or retry." });
       }
     } finally { setBusy(null); }
   };
   const checkTools = async () => {
+    if (retype || busy) return;
     const k = keyBody();
     if (!k || problem) { if (problem) setMsg({ tone: "bad", text: problem }); return; }
     setBusy("tools"); setMsg({ tone: "info", text: "Asking the model to call a tool…" });
@@ -745,6 +889,7 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
     } finally { setBusy(null); }
   };
   const save = async () => {
+    if (retype || busy) return;
     if (problem) { setMsg({ tone: "bad", text: problem }); return; }
     const k = keyBody();
     if (!k) return;
@@ -754,17 +899,18 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
       const r = await ask("custom_save", { endpoint: endpointBody(f), ...k });
       if (!r.ok) { setMsg({ tone: "bad", text: errorText(String(r.error ?? ""), r.message as string | undefined) }); return; }
       await refresh();
-      if (typeof r.provider === "string") void loadModels(r.provider, true);
+      if (typeof r.provider === "string") void loadModels(r.provider);
       onClose();
     } finally { setBusy(null); }
   };
 
   return (
     <form className="kx-panel kx-ep" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+      <fieldset className="kx-controls" disabled={!!busy}>
       {!f.id && (
         <label className="kx-field">
           <span>Start from</span>
-          <select value={f.template} onChange={(e) => { setF(formFromTemplate(templates(detail).find((x) => x.id === e.target.value))); setList([]); setMsg(null); }}>
+          <select value={f.template} onChange={(e) => edit(formFromTemplate(templates(detail).find((x) => x.id === e.target.value)))}>
             {templates(detail).map((x) => <option key={x.id} value={x.id}>{x.label}</option>)}
           </select>
         </label>
@@ -775,7 +921,7 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
       </div>
       <label className="kx-field">
         <span>{retype ? "Key — the base URL moved to another host: paste the key again" : local ? "Key (usually none on this Mac)" : f.id && detail.keys[f.id]?.set ? `Key — ${sourceText(detail.keys[f.id])}; paste to replace` : "Key"}</span>
-        <input type="password" value={key} onChange={(e) => setKey(e.target.value)} placeholder={t?.key_hint ? `${t.key_hint}…` : local ? "" : "Paste the key"} {...SECRET_INPUT} />
+        <input type="password" value={key} onChange={(e) => { setKey(e.target.value); setMsg(null); setList([]); }} placeholder={t?.key_hint ? `${t.key_hint}…` : local ? "" : "Paste the key"} {...SECRET_INPUT} />
       </label>
       <div className="kx-hintrow">
         <KeyLink url={TEMPLATE_KEY_URLS[f.template] ?? null} />
@@ -788,20 +934,21 @@ function EndpointEditor({ start, detail, ask, refresh, loadModels, onClose }: { 
           <input value={f.model} onChange={(e) => edit({ model: e.target.value })} list="kx-ep-models" placeholder="Test to list the models, or type an id" spellCheck={false} autoCapitalize="off" autoCorrect="off" />
           <datalist id="kx-ep-models">{list.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
         </label>
-        <label className="kx-field"><span>Context (tokens)</span><input type="number" min={4096} max={2000000} step={1024} value={f.context} onChange={(e) => edit({ context: Math.round(Number(e.target.value) || 0) })} /></label>
+        <label className="kx-field"><span>Context (tokens)</span><input type="number" min={4096} max={2000000} step={1} value={f.context} onChange={(e) => edit({ context: Math.round(Number(e.target.value) || 0) })} /></label>
       </div>
       <div className="kx-toggles">
         <label><input type="checkbox" checked={f.tools} onChange={(e) => edit({ tools: e.target.checked })} /> Calls tools (needed for the Brain)</label>
         <label><input type="checkbox" checked={f.vision} onChange={(e) => edit({ vision: e.target.checked })} /> Sees pictures</label>
       </div>
       <div className="kx-row-btns">
-        <button type="button" className="kx-btn" onClick={() => void test()} disabled={!!busy}>{busy === "test" ? "Testing…" : "Test"}</button>
-        <button type="button" className="kx-btn" onClick={() => void checkTools()} disabled={!!busy} title="Sends one tiny request with a dummy tool">{busy === "tools" ? "Checking…" : "Check tools · uses a few tokens"}</button>
+        <button type="button" className="kx-btn" onClick={() => void test()} disabled={!!busy || !!probeProblem || retype}>{busy === "test" ? "Testing…" : "Test"}</button>
+        <button type="button" className="kx-btn" onClick={() => void checkTools()} disabled={!!busy || !!problem || retype} title="Sends one tiny request with a dummy tool">{busy === "tools" ? "Checking…" : "Check tools · uses a few tokens"}</button>
         <span className="kx-spacer" />
         <button type="button" className="kx-btn" onClick={onClose} disabled={busy === "save"}>Cancel</button>
         <button type="submit" className="kx-btn primary" disabled={!!busy || !!problem || retype}>{busy === "save" ? "Saving…" : "Save"}</button>
       </div>
       {problem && !msg && <div className="kx-dim">{problem}</div>}
+      </fieldset>
       <Line msg={msg} />
     </form>
   );
@@ -874,7 +1021,7 @@ function Spending({ detail, ask, refresh }: { detail: BrainsDetail; ask: Ask; re
       {rows.map((r) => (
         <label key={r.pid} className="kx-spend">
           <span className="kx-spend-t">{r.label}</span>
-          <span className="kx-money">$<input inputMode="decimal" value={shown(r.pid, r.value, r.suggested)} placeholder="no cap" onChange={(e) => { setEdits((x) => ({ ...x, [r.pid]: e.target.value })); setMsg(null); }} aria-label={`${r.label}: dollars a day`} /> a day</span>
+          <span className="kx-money">$<input inputMode="decimal" disabled={busy} value={shown(r.pid, r.value, r.suggested)} placeholder="no cap" onChange={(e) => { const value = e.target.value; setEdits((x) => ({ ...x, [r.pid]: value })); setMsg(null); }} aria-label={`${r.label}: dollars a day`} /> a day</span>
           {r.value === null && r.suggested !== null && edits[r.pid] === undefined && <span className="kx-dim">suggested</span>}
         </label>
       ))}

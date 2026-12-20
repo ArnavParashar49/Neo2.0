@@ -79,14 +79,23 @@ async def ax_press(a: dict, c: ToolContext) -> str | ToolOutput:
     owner = await asyncio.to_thread(ax.app_of, e.ref) if e.ref is not None else ""
     # The app that owns the element, not whatever is in front: clicking NEO's own card to
     # approve brings NEO forward, and the question must stay the same.
-    if await gates._off_limits_el(e, pid, owner):
+    if await gates._off_limits_el(e, pid, owner, popup=c.extras.get(gates._POPUP_CONTROL)):
         return gates._protected_out()
-    if gate := await gates._ask_first("ax_press", a, e.title or e.value, owner):
+    if c.extras.get(gates._ANSWER_ELEMENT) is not e and (
+        gate := await gates._ask_first("ax_press", a, e.title or e.value, owner)
+    ):
         return gate
     # The look before a press a model chose (the user's own commands aren't second-guessed: they
     # are watching): the element's state and the scene, then watched until the first change.
-    watch = await asyncio.to_thread(ax.press_watch, e, pid) if c.origin == "agent" else None
-    out = await asyncio.to_thread(ax.press_el, e)
+    watch = (await asyncio.to_thread(ax.press_watch, e, pid)
+             if c.origin == "agent" and not c.extras.get(gates._LIVE_VIEW) else None)
+    out = None
+    if not ax.press_action(e) and pid and not c.extras.get(gates._POPUP_CONTROL):
+        from neo2.core.agent import browser_screen
+
+        out = await browser_screen.browser_press(e, pid, owner, c)
+    if out is None:
+        out = await asyncio.to_thread(ax.press_el, e)
     if not out.startswith("Error") and owner and await asyncio.to_thread(ax.regular, pid):
         apps.set_target(owner)  # "press the field, then type": the typing goes to that app
     effect = None
@@ -121,10 +130,37 @@ async def ax_set_value(a: dict, c: ToolContext) -> str:
     if await gates._off_limits_el(e, pid, owner):  # NEO's own field, or a protected app's
         return gates._protected_out()
     value = str(a.get("value") or "").replace("\r\n", "\n").replace("\r", "\n")
+    if edit := c.extras.get(gates._EDIT_SPAN):
+        if edit[0] is not e or await _one_line_only(e, pid):
+            return "Error: I couldn't confirm a safe document edit."
+        return await asyncio.to_thread(ax.replace_span, e, *edit[1:], value)
+    if c.extras.get(gates._SEARCH_INPUT) is e:
+        return await wait.in_thread(ax.search_input, e, value)
+    if c.extras.get(gates._WEB_QUERY) is e:
+        return await wait.in_thread(ax.search_input, e, value, web=True)
+    if destination := c.extras.get(gates._EMPTY_DOCUMENT):
+        from neo2.core.agent.window_commands import _file_url
+        from neo2.core.tools.computer import background
+
+        if destination[0] is not e or e.role != "AXTextArea" or await _one_line_only(e, pid):
+            return "Error: I couldn't verify a safe destination."
+
+        def put(*, cancel):
+            target = background.current()
+            if (not target or not target.valid() or not target.owns(e.ref) or ax.secure(e.ref)
+                    or _file_url(ax._attr(target.ref, "AXDocument")) != destination[1]
+                    or ax._attr(e.ref, "AXValue") != "" or cancel.is_set()):
+                return "Error: the destination changed or already contains text."
+            return ax.set_el_value(e, value)
+
+        return await wait.in_thread(put)
     joined = "\n" in value and await _one_line_only(e, pid)
     if joined:
         value = " ".join(part.strip() for part in value.split("\n") if part.strip())
-    out = await asyncio.to_thread(ax.set_el_value, e, value)
+    if c.extras.get(gates._LIVE_VIEW) and e.role in ax._SINGLE_LINE:
+        out = await wait.in_thread(ax.set_el_value, e, value)
+    else:
+        out = await asyncio.to_thread(ax.set_el_value, e, value)
     return out + _JOINED if joined and not out.startswith("Error") else out
 
 

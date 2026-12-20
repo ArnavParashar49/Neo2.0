@@ -196,6 +196,12 @@ class Registry:
     def remove(self, name: str) -> RegisteredTool | None:
         return self._tools.pop(name, None)
 
+    def prioritize(self, names: Iterable[str]) -> None:
+        """Move an ordered group to the front without changing its handlers or adding tools."""
+        first = {name: self._tools[name] for name in names if name in self._tools}
+        if list(self._tools)[:len(first)] != list(first):
+            self._tools = first | self._tools
+
     def subset(self, names: Iterable[str]) -> Registry:
         """A strict registry holding copies of just these tools (in this registry's order; a name
         it doesn't have is skipped). A copy, so later changes to either side never reach the other."""
@@ -227,7 +233,7 @@ class Registry:
         )
 
     async def invoke(self, name: str, args: dict[str, Any], ctx: ToolContext) -> ToolOutput:
-        from neo2.core.agent import confirm, grants
+        from neo2.core.agent import confirm, grants, performance
 
         # `confirm` / `cancel` belong to the user, not to a tool call: whatever a model passes is
         # dropped here (approval travels through confirm.approved()). So are NEO's own `_` args
@@ -240,7 +246,8 @@ class Registry:
             if k not in ("confirm", "cancel") and (approving or not k.startswith("_"))
         }
         with grants.call():
-            out = await self._invoke(name, args, ctx)
+            with performance.span("tool"):
+                out = await self._invoke(name, args, ctx)
             t = self.get(name)
             if t and t.untrusted and not out.halt:
                 # Counted per task, every time (a failure too can quote what it read): a yes "for

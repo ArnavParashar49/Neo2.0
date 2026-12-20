@@ -248,3 +248,24 @@ async def test_a_pages_icon_is_fetched_without_the_profiles_cookies(real):
             break
         await asyncio.sleep(0.1)
     assert seen and all(r["cookie"] is None for r in seen)
+
+
+async def test_click_and_type_use_observed_control_state_without_reading_values(real, monkeypatch):
+    page = await browser._b.page()
+    await page.set_content(FORM + '<label>Keep visible <input id=pin type=checkbox></label>')
+    observed = []
+    follow = browser._b.follow
+
+    async def watch(*args, **kw):
+        observed.append(kw["in_place"])
+        return await follow(*args, **kw)
+
+    monkeypatch.setattr(browser._b, "follow", watch)
+    for target in ("Keep visible", "Nickname"):
+        out = await registry().invoke("browser_click", {"target": target}, ToolContext())
+        assert out.ok, out.text
+    assert await page.locator("#pin").is_checked()
+    assert await page.locator("#b").evaluate("e => e.matches(':focus')")
+    assert observed == [True, True]
+    out = await registry().invoke("browser_type", {"target": "Nickname", "text": "Neo"}, ToolContext())
+    assert out.ok and await page.locator("#b").input_value() == "Neo"

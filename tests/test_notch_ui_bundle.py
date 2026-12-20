@@ -96,10 +96,11 @@ def test_no_page_speaks_for_neo_apps_shell():
     handlers = lib.split("tauri::generate_handler![")[1].split("]")[0]
     names = {h.strip().split("::")[-1] for h in handlers.split(",") if h.strip()}
     lens_cmds = {"lens_hello", "lens_painted", "lens_close", "lens_peek", "lens_allow_sc", "lens_glow"}
-    assert names == {"hide_window", "ws_token", "ui_host_changed", "set_frame", "clipboard_write", "show_quiet", "keys_ticket", "edit_env_file"} | lens_cmds
-    # (Brains & Keys' two answer only the window the shell itself created, at #/keys: keys.rs)
+    keys_cmds = {"keys_ticket", "show_keys", "edit_env_file"}
+    assert names == {"hide_window", "ws_token", "ui_host_changed", "set_frame", "clipboard_write", "show_quiet"} | lens_cmds | keys_cmds
+    # Brains & Keys commands answer only the window the shell itself created at #/keys.
     keys = (UI / "src-tauri" / "src" / "keys.rs").read_text()
-    for cmd in ("keys_ticket", "edit_env_file"):
+    for cmd in keys_cmds:
         body = keys.split(f"pub fn {cmd}(")[1].split("\n}\n")[0]
         assert "may_get_ticket(window.label(), ours(&app)" in body.split("\n")[2], cmd
     # (and Search Screen's six only its own overlay, at #/lens: lens.rs — none of them a menu action)

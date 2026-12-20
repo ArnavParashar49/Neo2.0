@@ -52,7 +52,7 @@ _IDLE_MS = 2500  # network quiet after a load: most pages get there, streaming o
 _CLICK_MS = 5000
 _FOLLOW_S = 0.8  # how long a click gets to open a tab or start loading a page
 _CHALLENGE_WAIT_S = 6.0  # an automatic "checking your browser" page usually clears by itself
-_SETTLE_S = 0.3  # after a banner closes or a key goes in
+_SETTLE_S = 0.12  # after a banner closes, a key goes in or a scroll starts
 _READ_CHARS = 6000  # one read fits the agent's per-result budget whole (nothing cut from the middle)
 _MAX_ELEMENTS = 150
 _MAX_LINKS = 3000
@@ -463,10 +463,10 @@ class _Browser:
         cur = self.current
         return "" if cur is None or cur.is_closed() else str(cur.url)
 
-    async def follow(self, page, before: set[int], url0: str):
+    async def follow(self, page, before: set[int], url0: str, *, in_place: bool = False):
         """The tab an action just opened — now the current one — or None when it opened none
         (it navigated this tab, or changed the page in place)."""
-        deadline = time.monotonic() + _FOLLOW_S
+        deadline = time.monotonic() + (_SETTLE_S if in_place else _FOLLOW_S)
         while True:
             new = [p for p in self.pages() if id(p) not in before]
             if new:
@@ -476,7 +476,7 @@ class _Browser:
                 return self.current
             if page.url != url0 or time.monotonic() >= deadline:
                 return None
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.025)
 
     def remember(self, page, entries: list[_El | str]) -> None:
         self.els = [e for e in entries if isinstance(e, _El)]
@@ -581,12 +581,35 @@ def _err(e: BaseException) -> str:
     return (str(e).splitlines() or [type(e).__name__])[0][:160]
 
 
+_CONTENT_READY = """() => {
+    const body = document.body;
+    if (!body || document.readyState !== 'complete' || !body.getClientRects().length ||
+        body.matches('[aria-busy=true]') || body.querySelector('main[aria-busy=true],[role=progressbar]'))
+        return false;
+    return (body.innerText || '').trim().length >= 80 ||
+        !!body.querySelector('input[type=search],input[type=text],textarea,[contenteditable=true]');
+}"""
+
+
 async def _settle(page) -> None:
-    """Loaded, then network-quiet if it gets there soon (pages that stream never do)."""
+    """A rendered document needn't wait for analytics and background connections.
+
+    Ask only for a readiness bit. The ordinary landing checks still precede reading the
+    document. Keep the old network-idle fallback and deadline on sparse or loading pages.
+    """
     with suppress(Exception):
         await page.wait_for_load_state("domcontentloaded", timeout=_NAV_MS)
+    start = time.monotonic()
+    if hasattr(page, "wait_for_function"):
+        try:
+            ready = await page.wait_for_function(_CONTENT_READY, polling=50, timeout=350)
+            await ready.dispose()
+            return
+        except Exception:  # noqa: BLE001 — a navigation may have replaced the execution context
+            pass
     with suppress(Exception):
-        await page.wait_for_load_state("networkidle", timeout=_IDLE_MS)
+        remaining = max(1, _IDLE_MS - int((time.monotonic() - start) * 1000))
+        await page.wait_for_load_state("networkidle", timeout=remaining)
 
 
 def _locator(page, target: str, role: str = ""):
@@ -1061,10 +1084,12 @@ def _then(done: str, out: ToolOutput) -> ToolOutput:
     return ToolOutput(f"{done}\n{out.text}", images=out.images)
 
 
-async def _after(page, before: set[int], url0: str, done: str, c: ToolContext) -> ToolOutput | str:
+async def _after(
+    page, before: set[int], url0: str, done: str, c: ToolContext, *, in_place: bool = False,
+) -> ToolOutput | str:
     """After a click, a submit or a key: follow a new tab, or wait for a new page and read it; an
     in-place change gets a moment to finish."""
-    new = await _browser().follow(page, before, url0)
+    new = await _browser().follow(page, before, url0, in_place=in_place)
     if new is not None:
         await _settle(new)
         out = await _show(new, c, url0, leave="close")
@@ -1074,8 +1099,9 @@ async def _after(page, before: set[int], url0: str, done: str, c: ToolContext) -
     if page.url != url0:
         await _settle(page)
         return _then(done + _browser().popups(), await _show(page, c, url0))
-    with suppress(Exception):
-        await page.wait_for_load_state("networkidle", timeout=1500)
+    if not in_place:
+        with suppress(Exception):
+            await page.wait_for_load_state("networkidle", timeout=1500)
     return f"{done}{_browser().popups()} The page stayed at {page.url} (browser_read shows what changed)."
 
 
@@ -1083,7 +1109,7 @@ async def _after(page, before: set[int], url0: str, done: str, c: ToolContext) -
 
 _JS_CONSENT = r"""() => {
   const BANNER = /cookie|consent|gdpr|tracking technolog|personali[sz]ed (?:ads|advertising|content)|einwilligung|datenschutz|consentement|consentimiento|consenso|toestemming/i;
-  const REJECT = /^(?:reject(?: all)?(?: cookies)?|reject (?:all |non[- ]essential |optional |additional |unnecessary )cookies|decline(?: all)?(?: cookies)?|decline (?:optional|non[- ]essential) cookies|deny(?: all)?|refuse(?: all)?|(?:use |allow |accept )?(?:only )?(?:strictly )?(?:necessary|essential|required)(?: cookies)?(?: only)?|continue without accepting|(?:i )?do not accept|alle ablehnen|ablehnen|nur (?:notwendige|erforderliche|essenzielle)(?: cookies)?(?: (?:akzeptieren|zulassen|erlauben))?|tout refuser|refuser(?: tout)?|continuer sans accepter|rechazar(?: todo| todas)?(?: las cookies)?|rifiuta(?: tutto| tutti)?|(?:alles )?weigeren|rejeitar(?: tudo| todos)?|recusar(?: tudo)?)$/i;
+  const REJECT = /^(?:(?:reject|decline)(?: all)?(?: cookies)?|(?:reject|decline|deny|refuse) (?:all )?(?:non[- ]?essential|optional|additional|unnecessary)(?: cookies)?|deny(?: all)?|refuse(?: all)?|(?:use |allow |accept )?(?:only )?(?:strictly )?(?:necessary|essential|required)(?: cookies)?(?: only)?|continue without accepting|(?:i )?do not accept|alle ablehnen|ablehnen|nur (?:notwendige|erforderliche|essenzielle)(?: cookies)?(?: (?:akzeptieren|zulassen|erlauben))?|tout refuser|refuser(?: tout)?|continuer sans accepter|rechazar(?: todo| todas)?(?: las cookies)?|rifiuta(?: tutto| tutti)?|(?:alles )?weigeren|rejeitar(?: tudo| todos)?|recusar(?: tudo)?)$/i;
   const ACCEPT = /^(?:accept|agree|allow|i agree|i accept|ok|okay|got it|akzeptieren|alle akzeptieren|tout accepter|aceptar|accetta)/i;
   const vis = e => { const r = e.getBoundingClientRect(); if (r.width < 2 || r.height < 2) return false;
     const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && +s.opacity !== 0; };
@@ -1154,16 +1180,20 @@ async def _decline_consent(page) -> str:
 # ---- one element: what it says and where it sits ----------------------------------------------------
 
 _JS_INFO = r"""e => {
+  // Playwright retargets a label to its control. Check that control's type and attributes too.
+  const label = e.tagName === 'LABEL' ? e : null;
+  const a = e.closest('a[href]');
+  if (label && label.control) e = label.control;
   const button = e.tagName === 'INPUT' && /^(?:submit|button|reset|image)$/i.test(e.type);
-  const own = [e.tagName === 'INPUT' ? '' : e.innerText, e.getAttribute('aria-label'), button ? e.value : '',
+  const own = [label?.innerText, e.tagName === 'INPUT' ? '' : e.innerText, e.getAttribute('aria-label'), button ? e.value : '',
                e.title, e.getAttribute('alt')].filter(x => typeof x === 'string' && x.trim()).join(' ');
   const labels = e.labels ? [...e.labels].map(l => l.innerText).join(' ') : '';
   const box = e.closest('dialog,[role=dialog],[role=alertdialog],form');
-  const a = e.closest('a[href]');
   const field = e.tagName === 'TEXTAREA' || e.tagName === 'SELECT' || (e.tagName === 'INPUT'
     && !/^(?:submit|button|reset|image|checkbox|radio|file|range|color|hidden)$/i.test(e.type));
   return {
     tag: e.tagName.toLowerCase(), type: (e.getAttribute('type') || '').toLowerCase(),
+    checked: e.matches('input[type=checkbox],input[type=radio]') ? e.checked : null,
     editable: field || e.isContentEditable || /^(?:textbox|searchbox|combobox)$/.test(e.getAttribute('role') || ''),
     autocomplete: (e.getAttribute('autocomplete') || '').toLowerCase(),
     words: [e.name, e.id, e.placeholder, e.getAttribute('aria-label'), labels].filter(Boolean).join(' ').slice(0, 300),
@@ -1194,6 +1224,21 @@ async def _info(loc) -> dict:
     except Exception:  # noqa: BLE001 — the action itself reports a missing element
         return {}
     return got if isinstance(got, dict) else {}
+
+
+async def _control_changed(loc, info: dict) -> bool:
+    """Did a field take focus or a native toggle flip? Never read the field's value."""
+    if loc is None or info.get("href"):
+        return False
+    try:
+        if isinstance(info.get("checked"), bool):
+            state = await loc.first.evaluate("e => (e.control || e).checked", timeout=100)
+            return isinstance(state, bool) and state != info["checked"]
+        if info.get("editable"):
+            return await loc.first.evaluate("e => (e.control || e).matches(':focus')", timeout=100) is True
+    except Exception:  # noqa: BLE001 — the element may have gone away during a navigation
+        pass
+    return False
 
 
 def _secret_kind(info: dict, name: str = "") -> str:
@@ -1260,7 +1305,7 @@ _USER_WAS_HERE = (
 _USER_READ = "The user used the browser while you waited (fields the user filled show as [filled by you])."
 
 
-def _card(kind: str):
+def _card(kind: str, *, stop_on_takeover: bool = False):
     """A NEO browser tool, as the chat's browser card sees it: the card opens for the job that
     calls it; while the user has the page the tool waits (then re-reads instead of acting on a page
     that may have changed); and it holds the page while it acts, so the user's input and NEO's never
@@ -1282,6 +1327,11 @@ def _card(kind: str):
                 # A step that acts on what its model saw of the page re-reads it instead; opening a
                 # page for a job that never saw this one acts on nothing the user changed.
                 if waited and kind in _ACTS and (kind != "open" or not job or live.saw_page(job)):
+                    # A standalone action has no planner to interpret a fresh page.
+                    # Never return a page read as evidence that the action ran.
+                    if stop_on_takeover:
+                        return ToolOutput("You took over the browser. I stopped before acting. "
+                                          "Please check the tab and ask again when ready.", ok=False)
                     return await _timed(_reread(c), name)
                 out = await _timed(fn(a, c), name)
                 if waited and kind == "read" and isinstance(out, ToolOutput) and not _halted(out):
@@ -1493,7 +1543,8 @@ async def browser_click(a: dict, c: ToolContext) -> str | ToolOutput:
         live.fail(_err(e), f"Couldn't click {said}")
         return f"Error: couldn't click {desc}: {_err(e)}"
     live.done()
-    return await _after(page, before, url0, f"Clicked {desc}.", c)
+    in_place = page.url == url0 and await _control_changed(loc, info)
+    return await _after(page, before, url0, f"Clicked {desc}.", c, in_place=in_place)
 
 
 @tool(
@@ -1852,6 +1903,9 @@ async def relaunch(url: str) -> None:
 
 async def shutdown(reason: str = "") -> None:
     """NEO is quitting ("") or the user erased everything ("erased")."""
+    if not runtime.library_bound() and (public := sys.modules.get("neo2.core.agent.web_controls")):
+        with suppress(Exception):
+            await public.shutdown()
     with suppress(Exception):
         await live.shutdown(reason)
     await _browser().close()

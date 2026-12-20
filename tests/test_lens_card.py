@@ -25,7 +25,8 @@ from PIL import Image
 from neo2.core import config, events
 from neo2.core.lens import ask, live, search
 from neo2.core.server import ws as ws_mod
-from tests.test_lens_ws import DISPLAY, SECRET, TICKET, _Lens, _open, _world  # noqa: F401 — (the fakes)
+from tests.test_lens_ws import DISPLAY, SECRET, TICKET, _Lens, _open
+from tests.test_lens_ws import _world as _world
 from tests.test_v2_ws_security import APP, PAGE, _Peer, _Shell, _with_server
 
 ISLAND = 69734208  # NotchHub's island's display (a CGDirectDisplayID)

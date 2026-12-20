@@ -21,6 +21,7 @@ html[data-surface="keys"], html[data-surface="keys"] body, html[data-surface="ke
 .kx-sub.ok { color: var(--ok); }
 
 .kx-main { max-width: 640px; margin: 0 auto; padding: 10px 22px 28px; display: flex; flex-direction: column; gap: 10px; }
+.kx-controls { display: contents; }
 
 .kx-section { border-top: 1px solid var(--edge); padding-top: 16px; margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
 .kx-section:first-of-type { border-top: 0; margin-top: 4px; padding-top: 6px; }

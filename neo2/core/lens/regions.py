@@ -184,7 +184,7 @@ def group_blocks(boxes: list[tuple[float, float, float, float]]) -> tuple[list[i
     for i in order:
         x, y, w, h = boxes[i]
         hit = -1
-        for b, (lx, ly, lw, lh) in enumerate(last):
+        for b, (lx, ly, _lw, lh) in enumerate(last):
             gap = y - (ly + lh)
             if abs(x - lx) <= BLOCK_COLUMN_PT and -0.5 * max(h, lh) <= gap < BLOCK_GAP * max(h, lh):
                 hit = b

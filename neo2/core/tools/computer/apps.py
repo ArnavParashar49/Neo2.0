@@ -12,7 +12,8 @@ from AppKit import NSWorkspace
 
 from neo2.core import effects
 from neo2.core.agent.confirm import ask_user
-from neo2.core.tools.computer import wait
+from neo2.core.decide._objc import pooled
+from neo2.core.tools.computer import background, wait
 
 
 def _env() -> dict[str, str] | None:
@@ -69,10 +70,14 @@ _TARGET_S = 180.0  # after this long without NEO touching an app, "type X" means
 
 def set_target(name: str) -> None:
     global _target
+    if background.current():
+        return
     _target = (name, time.time()) if name else None
 
 
 def target() -> str | None:
+    if bound := background.current():
+        return bound.app
     if _target and time.time() - _target[1] < _TARGET_S:
         return _target[0]
     return None
@@ -124,11 +129,19 @@ _POLL_S = 0.012  # how often "is it in front yet?" is asked while an app comes f
 async def _wait_front(pid: int, seconds: float) -> bool:
     """Is the app with this pid in front — now, or within ``seconds`` (asked every ~12 ms, done at
     the first yes)? ``seconds`` 0: asked once, no waiting."""
-    from neo2.core.tools.computer.focus import front_app
+    from neo2.core.agent import grounding
+    from neo2.core.tools.computer import focus
 
-    return bool(
-        await wait.until(lambda: front_app()[1] == pid, seconds, every=_POLL_S, thread=True)
-    )
+    preview = grounding.enabled()
+
+    def confirmed():
+        # While switching apps, both independent live sources must agree.
+        # No process list or cached frontmost app can confirm a switch alone.
+        if preview and (hit := focus._fast_front()):
+            return hit[1] == pid
+        return focus.front_app()[1] == pid
+
+    return bool(await wait.until(confirmed, seconds, every=_POLL_S, thread=True))
 
 
 async def bring_front(name: str, *, wait: float = 1.5) -> tuple[bool, str]:
@@ -162,6 +175,8 @@ async def _raise(a) -> tuple[bool, str]:
     from neo2.core.tools.computer.focus import force_front, note_bring
 
     real, pid = a.localizedName(), int(a.processIdentifier())
+    if background.current():
+        return False, real
     if await _wait_front(pid, 0.0):
         return True, real
     for _ in range(3):  # the app may still be opening its first window
@@ -244,6 +259,29 @@ async def settle_opened(target: str, before: str, same_s: float = _OPEN_SAME_S, 
     return got or await asyncio.to_thread(front_name)
 
 
+@pooled
+def ready_pid(name, bundle_id=""):
+    """An exact, visible running bundle can be raised without a second launch."""
+    from AppKit import NSRunningApplication
+
+    if not bundle_id:
+        from neo2.core.decide.inventory import snapshot
+
+        want = name.casefold().removesuffix(".app")
+        matches = {a.bundle_id for a in snapshot() or [] if a.kind == "app" and a.name.casefold() == want}
+        if len(matches) != 1:
+            return None
+        bundle_id = matches.pop()
+    if not bundle_id:
+        return None
+    running = NSRunningApplication.runningApplicationsWithBundleIdentifier_(bundle_id) or []
+    if len(running) == 1 and not running[0].isTerminated() and not running[0].isHidden():
+        pid = int(running[0].processIdentifier())
+        if background.bind(name, pid):
+            return pid
+    return None
+
+
 async def open_app(name: str) -> str:
     # URLs and file paths go straight to `open`; app names via -a.
     before = ""
@@ -253,6 +291,15 @@ async def open_app(name: str) -> str:
     elif "." in name and " " not in name and not name.lower().endswith(".app"):
         code, _, err = await _run(["open", f"https://{name}"])
     else:
+        from neo2.core.agent import grounding
+
+        if (not background.current() and grounding.enabled()
+                and (pid := await asyncio.to_thread(ready_pid, name))):
+            ok, real = await bring_pid_front(pid)
+            set_target(real)
+            if ok:
+                return f"Opened {real}"
+            return ask_user(f"I couldn't bring {real or name} to the front. Can you select it?")
         code, _, err = await _run(["open", "-a", name])
         if code != 0 and " " not in name.strip() and name.isascii():
             # Not an installed app — a single word is almost always a website ("youtube", "github"),
@@ -325,14 +372,34 @@ async def quit_app(name: str) -> str:
     return await osascript(f"tell application {_q(name)} to quit") or f"Quit {name}"
 
 
+def _open_web(url):
+    """Use Launch Services directly for an unchanged HTTP(S) URL. None means no dispatch."""
+    from AppKit import NSURL
+
+    target = NSURL.URLWithString_(url)
+    if not target or not target.host() or target.scheme() not in ("http", "https") or str(target.absoluteString()) != url:
+        return None
+    send = NSWorkspace.sharedWorkspace().openURL_
+    effects.guard("launch", "open a web address in the default browser", via=send)
+    return bool(send(target))
+
+
 async def open_url(url: str, browser_id: str = "", browser_name: str = "") -> str:
     """Open a web page: in the browser given by bundle id, else in the user's default browser
     (whatever macOS says that is), and bring that browser to the front."""
     if not re.match(r"^[a-z][\w+.-]*:", url, re.I) or re.match(r"^[\w.-]+:\d+(?:/|$)", url):
         url = "https://" + url  # "github.com", "localhost:3000"
-    code, _, err = await _run(["open", "-b", browser_id, url] if browser_id else ["open", url])
-    if code != 0:
-        return f"Error: couldn't open {url}: {err}"
+    from neo2.core.agent import grounding
+
+    sent = None
+    if not browser_id and not background.current() and grounding.enabled():
+        sent = await asyncio.to_thread(_open_web, url)
+    if sent is None:
+        code, _, err = await _run(["open", "-b", browser_id, url] if browser_id else ["open", url])
+        if code != 0:
+            return f"Error: couldn't open {url}: {err}"
+    elif not sent:
+        return "Error: macOS declined to open the web address."
     browser = browser_name or default_browser()
     if browser:
         ok, real = await bring_front(browser)

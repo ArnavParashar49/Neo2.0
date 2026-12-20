@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -28,7 +29,7 @@ from neo2.core import logger, runtime
 from neo2.core.agent import batch, failures
 from neo2.core.agent.confirm import NEEDS_CONFIRM, NEEDS_USER
 from neo2.core.agent.prompt import guidance as prompt_guidance
-from neo2.core.agent.registry import Registry, ToolContext, ToolOutput, fence
+from neo2.core.agent.registry import USERS_WORDS, Registry, ToolContext, ToolOutput, fence
 from neo2.core.agent.registry import registry as default_registry
 from neo2.core.config import settings
 from neo2.core.events import EventBus, NeoState
@@ -140,6 +141,71 @@ def _looks(reg: Registry, name: str) -> bool:
     return bool(t and t.parallel_safe) or name in _LOOK_ONLY
 
 
+_INPUTS = frozenset({"drag", "click", "click_text", "ax_press", "ax_set_value", "type_text", "hotkey", "scroll"})
+_NAVIGATION = frozenset({"up", "down", "left", "right", "pageup", "pagedown"})
+_FAILED_RELAYS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _relay(ctx: ToolContext, job: str):
+    """Deduplicate only within one identified, delegated request. A new request always gets a fresh try."""
+    if not job or not ctx.user_text.strip() or ctx.get(USERS_WORDS):
+        return None
+    from neo2.core.reflex import outcomes
+
+    ledger = outcomes.ledger()
+    with ledger._lock:
+        episode = ledger._get(job)
+        if not episode or episode.source != "live" or episode.settled or not episode.calls:
+            return None
+    # The key is the episode object, never the user or a time window. The value
+    # contains only process-local hashes and expires with the episode.
+    return _FAILED_RELAYS.setdefault(episode, set()), hash(" ".join(ctx.user_text.split()))
+
+
+def _movement(call: ToolCall) -> bool:
+    return call.name == "scroll" or (
+        call.name == "hotkey" and str(call.args.get("keys", "")).lower() in _NAVIGATION
+    )
+
+
+@dataclass
+class _Progress:
+    """Only count uncertain screen work. Looking again isn't evidence an input worked."""
+
+    failures: int = 0
+    drags: int = 0
+    last_view: int | None = None
+
+    def observe(self, provider: Provider) -> None:
+        # The window reader already excludes volatile AX ids and ticking clocks.
+        # A new control layout allows a fresh series of drags in the same task.
+        view = getattr(getattr(provider, "stream", None), "prior", None)
+        if view:
+            current = hash(view)
+            if current != self.last_view:
+                self.drags = 0
+                self.last_view = current
+
+    def stop_before(self, call: ToolCall) -> str:
+        if call.name in _INPUTS and self.failures >= 4:
+            return "Several controls failed in a row. Can you check the current window?"
+        if call.name == "drag" and self.drags >= 4:
+            return "I couldn't verify the last drags. Can you check the current selection?"
+        return ""
+
+    def record(self, call: ToolCall, out: ToolResult) -> None:
+        if call.name not in _INPUTS or batch.halted(out):
+            return
+        failed = not out.ok or batch.missed(out, call.name)
+        self.failures = self.failures + 1 if failed else 0
+        effect = batch.effect(out)
+        if not failed and (batch.verified(call.name, out) or batch.moved_scene(out)
+                           or (self.last_view is None and getattr(effect, "changed", None) is True)):
+            self.drags = 0
+        elif call.name == "drag":
+            self.drags += 1
+
+
 def _halt_kind(text: str) -> Stopped | None:
     t = text.lstrip()
     if t.startswith(NEEDS_CONFIRM):
@@ -230,6 +296,7 @@ async def _run_calls(
     blind: bool = False,
     *,
     stuck: failures.RunFailures | None = None,
+    progress: _Progress | None = None,
 ) -> list[ToolResult]:
     """`allowed`: the only tools that may run (None = any the model names). `blind`: the brain
     that chose these calls has no vision (the input tools won't act on screen coordinates).
@@ -245,6 +312,8 @@ async def _run_calls(
                 c.id, c.name, f"Error: {c.name[:60]} isn't available here — use only the tools you were given.", ok=False
             )
         look = _looks(reg, c.name)
+        if progress is not None and not look and (reason := progress.stop_before(c)):
+            return ToolResult(c.id, c.name, f"{NEEDS_USER}: {reason}", ok=False)
         if stuck is not None and not look and (twice := stuck.seen_twice(c)):
             # This exact step already failed twice the same way: not run, and not shown to the host
             # (no tool_start / tool_end) — the run goes on, and the model reads why.
@@ -274,9 +343,12 @@ async def _run_calls(
                     stuck.looked()
             elif stuck.record(c, ok=out.ok, kind=kind) == 2:
                 content += "\n" + failures.advice(kind)  # NEO's own words: after the fence, never in it
-        return ToolResult(
+        result = ToolResult(
             call_id=c.id, name=c.name, content=content, ok=out.ok, images=out.images, effect=batch.effect(out)
         )
+        if progress is not None and not look:
+            progress.record(c, result)
+        return result
 
     # Keep the model's order: consecutive read-only (parallel_safe) calls run together, any
     # side-effect call runs at its own position. Once a call asks the human, nothing after it
@@ -385,6 +457,10 @@ async def run_agent(
     verified = False
     sees = True  # the brain that answered last can see pictures
     stuck = failures.RunFailures() if s.stuck_breaker else None  # this run's failed steps
+    preview = (s.stuck_breaker and getattr(s, "_realtime_preview", False)
+               and not runtime.library_bound() and not runtime.library_mode())
+    progress = _Progress() if preview else None
+    relay = _relay(ctx, job) if preview else None
 
     def end(r: AgentResult, why: str = "") -> AgentResult:
         """Every run ends here: one line saying why, how many steps and how long — no words of
@@ -392,7 +468,14 @@ async def run_agent(
         why = why or r.stopped
         log.info(f"[loop] end={why} steps={len(r.steps)} s={_time.monotonic() - started:.1f}")
         failures.tally(f"agent_end_{why}")
+        if relay and r.stopped in {"needs_user", "error", "thrash", "max_steps"}:
+            relay[0].add(relay[1])
         return r
+
+    if relay and relay[1] in relay[0]:
+        await _settle(ev, idle_on_finish, job)
+        reason = "I already tried that step for this request and stopped. Can you check the result?"
+        return end(AgentResult(reason, "needs_user", question=reason), "duplicate")
 
     async def check() -> Message:
         note = await batch.verify_message(reg, enabled, ctx, unseen, sees=sees, ev=ev, job=job)
@@ -474,7 +557,12 @@ async def run_agent(
         )
         repeats = repeats + 1 if key and key == last_key else 0
         last_key = key
-        if repeats >= 2:
+        if progress is not None:
+            progress.observe(provider)
+        moving = progress is not None and not progress.failures and all(
+            _movement(c) or _looks(reg, c.name) for c in calls
+        )
+        if repeats >= 2 and not moving:
             # Keep the transcript valid: every tool_call must have a matching result.
             messages.append(
                 Message.tool([ToolResult(c.id, c.name, "skipped: repeated call, loop stopped", ok=False) for c in calls])
@@ -521,7 +609,7 @@ async def run_agent(
         ran = (
             await _run_calls(
                 real, reg, ctx, ev, s.max_tool_result_chars, job, set(enabled) if strict else None,
-                blind=not _saw(turn, provider), stuck=stuck,
+                blind=not _saw(turn, provider), stuck=stuck, progress=progress,
             )
             if real
             else []

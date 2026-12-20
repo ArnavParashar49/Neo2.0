@@ -35,7 +35,7 @@ from neo2.core.agent import confirm, grants
 from neo2.core.agent.registry import ToolContext, ToolOutput, fence
 from neo2.core.config import decide_mode, settings
 from neo2.core.security import policy
-from neo2.core.tools.computer import apps, ax, pointer
+from neo2.core.tools.computer import apps, ax, background, pointer
 from neo2.core.tools.computer import input as inp
 
 # ---- Accessibility ------------------------------------------------------------------------
@@ -94,6 +94,10 @@ def _ax_off_texts() -> tuple[str, str]:
     """(the question, the error after it) when Accessibility is off. Embedded in another app, it is
     that app's process macOS must trust, not NEO.app: the texts name it."""
     if not runtime.library_bound():
+        from neo2.core.permissions import in_preview, preview_ax_help
+
+        if in_preview():
+            return preview_ax_help(), _AX_STILL_OFF.replace("for NEO,", "for NEO Preview,")
         return AX_OFF, _AX_STILL_OFF
     app = _host_app()
     ask = _off_for_host("Accessibility")
@@ -137,6 +141,17 @@ def _input_doubt() -> str:
         return "" if inp.can_post() else INPUT_DOUBT
     except Exception:  # noqa: BLE001
         return ""
+
+
+# Private capability, scoped to one exact live AX object, never a model argument.
+_ANSWER_ELEMENT = object()
+_POPUP_CONTROL = object()
+_LIVE_VIEW = object()  # a scoped planner owns the next observation
+_EDIT_SPAN = object()  # private (element, original, offset, old text), never model arguments
+_SEARCH_INPUT = object()  # a verified search field in the current window
+_EMPTY_DOCUMENT = object()  # verified destination element and file for a direct handoff
+_RETURN_FIELD = object()  # check the exact semantic field again just before Return
+_WEB_QUERY = object()  # verified blank live query field in an explicitly requested flow
 
 
 def _dialog_text(els=None, app: str = "") -> str:
@@ -252,14 +267,18 @@ async def _protected_hit(h: ax.Hit, x: float, y: float) -> bool:
     return await _protected_at("", x, y)
 
 
-async def _off_limits_el(e: ax.Element, pid: int, owner: str) -> bool:
+async def _off_limits_el(e: ax.Element, pid: int, owner: str, *, popup=None) -> bool:
     """Is an ax_tree element NEO's own, in the system menu, or a protected app's? By its process
     when that is known, else by its owner's name, else by whose window is at its centre (fail
     closed)."""
     if pid and ax.is_neo(pid, owner):
         return True
-    if e.role in _MENU_ROLES and e.ref is not None and await asyncio.to_thread(_in_system_menu, e.ref, e.role):
-        return True
+    if e.role in _MENU_ROLES and e.ref is not None:
+        if popup is not None:
+            if not await asyncio.to_thread(ax.popup_owns, popup, e, pid):
+                return True
+        elif await asyncio.to_thread(_in_system_menu, e.ref, e.role):
+            return True
     if pid:
         return _protected(owner, pid)
     return await _protected_at(owner, *e.center)
@@ -331,6 +350,10 @@ async def _guard_front(want: str = "") -> str | None:
     brought forward if needed. If macOS won't, nothing is sent and the user is told, instead of
     typing into whatever they happen to be using."""
     goal = want or apps.target()
+    if bound := background.current():
+        if (goal and goal.casefold() != bound.app.casefold()) or not await asyncio.to_thread(bound.valid):
+            return confirm.ask_user(background.LOST)
+        return None
     if goal and _protected(goal):  # never brought forward, even to refuse it afterwards
         return _refuse_protected()
     front = apps.front_name()
@@ -379,6 +402,10 @@ async def _watch(
 ) -> pointer.Look | None:
     """The look before an input a model chose (the user's own commands aren't second-guessed:
     they are watching), with the pointer already at ``hover``, where the input will leave it."""
+    if background.current():
+        # The planner reads the target's window after every action. A display crop
+        # here would include the user's foreground app.
+        return None
     return await pointer.before(pid, pts, hover) if c.origin == "agent" else None
 
 

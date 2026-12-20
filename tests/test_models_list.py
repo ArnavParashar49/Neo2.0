@@ -179,6 +179,21 @@ async def test_deepseek_says_its_context(openai_api):
     assert r["defaults"] == {"brain": "custom:deepseek@deepseek-v4-pro", "quick": "custom:deepseek@deepseek-flash"}
 
 
+async def test_endpoint_edits_change_cached_capabilities_and_defaults(openai_api):
+    ep = {"id": "custom:demo", "label": "Demo", "base_url": "https://studio.example/v1", "model": "a"}
+    fake_key = "test-key-0000000"
+    openai_api.answer = (200, _ids("a", "b"))
+    first = await kc.models_list("custom", fake_key, endpoint=ep)
+    assert first["defaults"]["brain"] == "custom:demo@a"
+    edited = {**ep, "model": "b", "tools": False, "vision": True}
+    second = await kc.models_list("custom", fake_key, endpoint=edited)
+    assert second["defaults"] == {"quick": "custom:demo@b", "eyes": "custom:demo@b"}
+    assert all(m["sees"] and not m["tools"] for m in second["models"])
+    openai_api.answer = (200, _ids("a", capabilities={"function_calling": False, "vision": False}))
+    third = await kc.models_list("custom", fake_key, endpoint={**ep, "vision": True})
+    assert third["defaults"] == {"quick": "custom:demo@a"}
+
+
 async def test_a_list_is_kept_for_ten_minutes_per_key(openai_api, monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(kc, "_now", lambda: clock[0])

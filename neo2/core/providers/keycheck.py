@@ -24,6 +24,7 @@ kept for 10 minutes (per provider, endpoint and key — the key itself is never 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import time
@@ -33,7 +34,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from neo2.core import logger
+from neo2.core import brainref, keyshape, logger
 
 log = logger(__name__)
 
@@ -51,7 +52,7 @@ STATUSES = ("ok", "bad_key", "no_access", "no_credit", "rate_limited", "not_foun
 # Tests hand in an httpx.MockTransport here (nothing leaves the process).
 _transport: httpx.AsyncBaseTransport | None = None
 _now = time.monotonic
-_cache: dict[tuple[str, str, str], tuple[float, dict[str, Any]]] = {}
+_cache: dict[tuple[str, str, str, str], tuple[float, dict[str, Any]]] = {}
 
 
 @dataclass(frozen=True)
@@ -175,7 +176,6 @@ def _endpoint(pid: str, endpoint: Any, s: Any) -> Any:
     """The endpoint being checked: one as the window's form has it (`endpoint`, checked as it would
     be saved — a form not saved yet gets :data:`FORM_ID`), or the saved one `pid` names. None:
     neither."""
-    from neo2.core import brainref
     from neo2.core.providers import catalog
 
     if endpoint is not None:
@@ -351,6 +351,24 @@ async def check(provider: str, key: str | None = None, endpoint: Any = None) -> 
         return _failure(e, host)
 
 
+async def check_for_save(provider: str, key: str, extra: list[str]) -> KeyCheck:
+    """Check each distinct newly supplied key under one deadline before replacing a saved key."""
+    supplied = [key, *extra]
+    keys = list(dict.fromkeys(supplied))
+    try:
+        async with asyncio.timeout(TIMEOUT_S):
+            results = await asyncio.gather(*(check(provider, k) for k in keys))
+    except TimeoutError:
+        return KeyCheck(False, "timeout", None, "The provider timed out while checking the keys. Try again.")
+    for i, result in enumerate(results):
+        if not result.ok:
+            if i:
+                index = supplied.index(keys[i])
+                return KeyCheck(False, result.status, result.http, f"Extra key {index}. {result.message}")
+            return result
+    return next((r for r in results if r.status == "rate_limited"), results[0])
+
+
 async def check_tools(endpoint: Any, key: str | None = None) -> KeyCheck:
     """The optional "Check tools" of an endpoint ("uses a few tokens"): one tiny chat completion with
     a dummy tool, to see that the model really calls tools. Never raises."""
@@ -410,7 +428,7 @@ def _entry(pid: str, cp: Any, raw: dict[str, Any]) -> dict[str, Any] | None:
     mid = str(raw.get("id") or raw.get("name") or "").strip()
     if pid == "gemini":
         mid = mid[len("models/") :] if mid.startswith("models/") else mid
-    if not mid or _HIDDEN.search(mid):
+    if not brainref.valid_model(mid) or _HIDDEN.search(mid):
         return None
     km = _known(pid, mid)
     label = km.label if km else mid
@@ -443,7 +461,9 @@ def _entry(pid: str, cp: Any, raw: dict[str, Any]) -> dict[str, Any] | None:
         else:
             tools, sees = cp.tools, cp.vision
         context = _num(raw.get("max_context_length")) or _num(raw.get("context_window")) or _num(raw.get("context_length")) or cp.context
-    out: dict[str, Any] = {"id": mid, "label": label, "sees": bool(sees), "tools": bool(tools), "context": context}
+    out: dict[str, Any] = {
+        "id": mid, "label": keyshape.scrub(label), "sees": bool(sees), "tools": bool(tools), "context": context,
+    }
     if km is not None and km.tier in ("recommended", "cheap", "premium"):
         out["tier"] = km.tier
     if km is not None and km.price:
@@ -467,7 +487,7 @@ def _ref(pid: str, model: str) -> str:
     return f"{pid}@{model}"
 
 
-def _defaults(pid: str, cp: Any, ids: set[str] | None) -> dict[str, str]:
+def _defaults(pid: str, cp: Any, available: dict[str, dict[str, Any]] | None) -> dict[str, str]:
     """The pre-selected brain per role; one whose model the live list doesn't have is dropped (R8)."""
     from neo2.core.providers import catalog
 
@@ -484,10 +504,16 @@ def _defaults(pid: str, cp: Any, ids: set[str] | None) -> dict[str, str]:
     else:
         p = catalog.provider(pid)
         refs = dict(p.defaults) if p is not None else {}
-    if ids is None:
+    if available is None:
         return refs
     s = _settings()
-    return {r: ref for r, ref in refs.items() if catalog.describe(ref, s).model in ids}
+    defaults = {}
+    for role, ref in refs.items():
+        model = available.get(catalog.describe(ref, s).model)
+        if not model or (role == "brain" and not model["tools"]) or (role == "eyes" and not model["sees"]):
+            continue
+        defaults[role] = ref
+    return defaults
 
 
 def _fallback_models(pid: str, cp: Any) -> list[dict[str, Any]]:
@@ -511,7 +537,8 @@ async def models_list(provider: str, key: str | None = None, endpoint: Any = Non
         return {"provider": str(provider or ""), "ok": False, "models": [], "defaults": {}, "error": f.result.status,
                 "message": f.result.message}  # fmt: skip
     host = _host(base)
-    ck = (pid, base, _fingerprint(k))
+    # The same key and address can be tested with different model or capability settings.
+    ck = (pid, base, _fingerprint(k), cp.model_dump_json() if cp is not None else "")
     hit = _cache.get(ck)
     if hit is not None and not refresh and _now() - hit[0] < CACHE_S:
         return hit[1]
@@ -537,12 +564,12 @@ async def models_list(provider: str, key: str | None = None, endpoint: Any = Non
             from neo2.core import providers
 
             providers.rebuild(pid, changed)  # (a brain built on what was known before is built again)
-    ids = {e["id"] for e in entries}
+    available = {e["id"]: e for e in entries[:MAX_MODELS]}
     out = {
         "provider": pid,
         "ok": True,
         "models": entries[:MAX_MODELS],
-        "defaults": _defaults(pid, cp, ids),
+        "defaults": _defaults(pid, cp, available),
         "error": None,
         "message": _words("ok", host),
     }

@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     def settings_customise_sources(
         cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
     ):  # pydantic-settings calls it with these, by name
-        """The environment, then what was saved in NEO (its key store, then its saved brains), then
+        """The environment, then what was saved in NEO (its saved brains, then its key store), then
         the .env files. With effects off (a test, a scratch script run with NEO_NO_EFFECTS=1),
         never the .env files nor NEO's own real files: ~/.neo holds the user's real API keys (a
         test's own store path is read)."""
@@ -206,6 +206,7 @@ class Settings(BaseSettings):
 
     # ---- voice -----------------------------------------------------------------------
     voice: VoiceBackend = "auto"  # auto = Live if key + quota, else local cascade
+    speech_end_ms: int = 500  # trailing pause after words, Live and on-device
     listen_timeout_s: float = 5.0  # close the voice session after this much silence from you
     # Listen for "Neo". On: the microphone stays open so the wake word can be heard (macOS shows its
     # orange dot all the time). Off: the microphone is closed while NEO is idle and opens only when NEO
@@ -240,10 +241,34 @@ class Settings(BaseSettings):
     # Voice commands the fast paths fully cover run the moment you stop talking, without
     # waiting for Gemini Live to pick the tool (questions still go to the model).
     live_command_lane: bool = True
+    # Only the connected desktop shell activates this profile. Existing
+    # installations keep their regular behavior unless the user opts in.
+    realtime: bool = False
+    _realtime_preview: bool = False
+    preview_realtime: bool = True
+    preview_screen: bool = True
+    preview_local_stt: bool = True
+
+    def activate_preview(self) -> None:
+        """Preview defaults never replace explicit preferences or write the shared settings file."""
+        if not self.preview_realtime:
+            return
+        self._realtime_preview = True
+        if "speech_end_ms" not in self.model_fields_set:
+            self.speech_end_ms = 350
+
     stt_model: str = "mlx-community/parakeet-tdt-0.6b-v3"
     tts_model: str = "mlx-community/Kokoro-82M-bf16"
     tts_voice: str = "af_heart"
     live_voice: str = "Charon"
+
+    @field_validator("speech_end_ms", mode="before")
+    @classmethod
+    def _speech_end(cls, v):
+        try:
+            return max(350, min(1500, int(str(v).strip())))
+        except ValueError:
+            return 500
 
     @field_validator("wake_gate", mode="before")
     @classmethod
@@ -379,10 +404,19 @@ class Settings(BaseSettings):
         read at all (never an embedded agent's settings)."""
         if not cls._reads_environ or not isinstance(data, dict) or not data.get("custom_providers"):
             return data
-        named = [(cp, v) for cp in brainref.custom_list(data.get("custom_providers")) if (v := cp.key_env)]
+        from neo2.core.keystore import StoredKey
+
+        endpoints = brainref.custom_list(data.get("custom_providers"))
+        raw = data.get("custom_keys")
+        keys = _custom_keys(raw)
+        if isinstance(raw, dict):
+            for cp in endpoints:
+                stored = raw.get(cp.id)
+                if isinstance(stored, StoredKey) and stored.matches(cp.base_url):
+                    keys[cp.id] = stored.key
+        named = [(cp, v) for cp in endpoints if (v := cp.key_env)]
         if not named:
-            return data
-        keys = _custom_keys(data.get("custom_keys"))
+            return {**data, "custom_keys": keys}
         mine = _store_aliases()
         for cp, var in named:
             from_env = os.environ.get(var, "").strip()
@@ -971,15 +1005,15 @@ def _store_aliases() -> set[str]:
 
 
 def _store_sources(settings_cls: type[BaseSettings]) -> tuple[PydanticBaseSettingsSource, ...]:
-    """What the user saved in NEO, as settings sources (neo2.core.keystore): the key store, then the
-    saved brains. A path that is None isn't read; the real ones never while effects are off."""
+    """Read endpoint addresses first because an endpoint edit writes its key before its address.
+    A path that is None isn't read; the real ones never while effects are off."""
     from neo2.core import keystore
 
     out: list[PydanticBaseSettingsSource] = []
-    if KEY_STORE_PATH is not None and not keystore.refused(KEY_STORE_PATH):
-        out.append(keystore.KeyStoreSource(settings_cls, KEY_STORE_PATH))
     if SAVED_PATH is not None and not keystore.refused(SAVED_PATH):
         out.append(keystore.SavedSource(settings_cls, SAVED_PATH))
+    if KEY_STORE_PATH is not None and not keystore.refused(KEY_STORE_PATH):
+        out.append(keystore.KeyStoreSource(settings_cls, KEY_STORE_PATH))
     return tuple(out)
 
 

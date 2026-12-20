@@ -25,7 +25,7 @@ export function isNoModelProblem(text: string): boolean {
   return /^NEO has no AI model yet\b/.test(text);
 }
 
-export type CardState = "idle" | "opening" | "opened" | "terminal" | "busy";
+export type CardState = "idle" | "opening" | "opened" | "terminal" | "busy" | "offline" | "timeout";
 
 /** What the card shows after `open_keys` answered (or a setup_needed came): the window opened, the
  *  terminal command (no NEO.app), or "already opening" (asked in the last few seconds). */
@@ -45,6 +45,8 @@ export function afterSetupNeeded(s: SetupNeeded | null | undefined): CardState {
 export function cardNote(state: CardState): string | null {
   switch (state) {
     case "opening": return "Opening Brains & Keys…";
+    case "offline": return "NEO is disconnected. Try again after it reconnects.";
+    case "timeout": return "NEO didn't confirm the request. Try opening Brains & Keys again.";
     case "opened": return "Brains & Keys is open — paste a key there.";
     case "busy": return "Brains & Keys is opening.";
     case "terminal": return `In a terminal, run: ${COMMAND}`;

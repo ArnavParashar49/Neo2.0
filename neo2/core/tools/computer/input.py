@@ -11,12 +11,13 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import Quartz as Q
 
 from neo2.core import effects
-from neo2.core.tools.computer import wait
+from neo2.core.tools.computer import background, cursor, wait
 
 _KEYCODES = {
     "a": 0,
@@ -157,13 +158,25 @@ def _pause(s: float) -> None:
     wait.precise_sleep(s)
 
 
-def _post(ev) -> None:
+def _post(ev, *, pen: ForegroundPen | None = None) -> None:
+    """The sole global event path. A bound canvas must validate each pen event."""
     global _sent
+    if pen is None:
+        if background.current():
+            raise RuntimeError("Global events are disabled for a window-bound task.")
+    else:
+        if type(pen) is not ForegroundPen:
+            raise RuntimeError("A verified foreground pen is required.")
+        next_state = pen.prepare(ev)
+        if next_state is None:
+            return
     _sent += 1
     if _watch is not None:
         _watch(ev)
     effects.guard("input", "post a keyboard or mouse event", via=Q.CGEventPost)
     Q.CGEventPost(Q.kCGHIDEventTap, ev)
+    if pen is not None:
+        pen.last, pen.down = next_state
 
 
 def _post_to_pid(pid: int, ev) -> None:
@@ -172,6 +185,8 @@ def _post_to_pid(pid: int, ev) -> None:
     (kCGEventTargetUnixProcessID) — and never into NEO's own processes or a protected app. Counted
     like _post's (a look kept from before it is out of date)."""
     global _sent
+    if (target := background.current()) and target.pid != pid:
+        raise RuntimeError(background.LOST)
     _sent += 1
     try:
         Q.CGEventSetIntegerValueField(ev, Q.kCGEventTargetUnixProcessID, int(pid))
@@ -182,7 +197,7 @@ def _post_to_pid(pid: int, ev) -> None:
     from neo2.core.tools.computer import ax
 
     ax.refuse_off_limits(int(pid))
-    effects.guard("input", "post a keyboard event to one app", via=Q.CGEventPostToPid)
+    effects.guard("input", "post an input event to one app", via=Q.CGEventPostToPid)
     Q.CGEventPostToPid(pid, ev)
 
 
@@ -230,8 +245,83 @@ def mouse_position() -> tuple[float, float]:
     return float(loc.x), float(loc.y)
 
 
+def _window_event(ev, wid, origin, height):
+    """AppKit associates a mouse event with an NSWindow by window number. A Quartz
+    event posted straight to a PID otherwise arrives at window zero. With no local
+    NSWindow for that number, AppKit encodes the supplied point relative to the
+    receiver's top left. Preserve that point (CGEventSetLocation clears it)."""
+    from AppKit import NSEvent
+
+    p = Q.CGEventGetLocation(ev)
+    location = (p.x - origin[0], height - p.y + origin[1])
+    kind = Q.CGEventGetType(ev)
+    wheel = kind == Q.kCGEventScrollWheel
+    count = 0 if wheel else Q.CGEventGetIntegerValueField(ev, Q.kCGMouseEventClickState)
+    down = kind in (Q.kCGEventLeftMouseDown, Q.kCGEventRightMouseDown, Q.kCGEventOtherMouseDown,
+                    Q.kCGEventLeftMouseDragged)
+    native = NSEvent.mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure_(
+        Q.kCGEventMouseMoved if wheel else kind, location, Q.CGEventGetFlags(ev), time.monotonic(),
+        wid, None, 0, count, float(down),
+    )
+    event = native.CGEvent()
+    if wheel:
+        Q.CGEventSetType(event, kind)
+        for field in (Q.kCGScrollWheelEventDeltaAxis1, Q.kCGScrollWheelEventDeltaAxis2,
+                      Q.kCGScrollWheelEventPointDeltaAxis1, Q.kCGScrollWheelEventPointDeltaAxis2,
+                      Q.kCGScrollWheelEventFixedPtDeltaAxis1, Q.kCGScrollWheelEventFixedPtDeltaAxis2):
+            Q.CGEventSetIntegerValueField(event, field, Q.CGEventGetIntegerValueField(ev, field))
+    else:
+        button = Q.CGEventGetIntegerValueField(ev, Q.kCGMouseEventButtonNumber)
+        Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventButtonNumber, button)
+    Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventWindowUnderMousePointer, wid)
+    Q.CGEventSetIntegerValueField(event, Q.kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, wid)
+    return event
+
+
+def _mouse_sender(x, y, *, bound=None):
+    """Bind one gesture to one window. Never warp or restore the system pointer in Preview."""
+    target = background.current()
+    if bound is not None and target is not bound:
+        raise RuntimeError(background.LOST)
+    if target:
+        target.check_point(x, y)
+        height = Q.CGDisplayBounds(Q.CGMainDisplayID()).size.height
+
+        def directed(ev):
+            _post_to_pid(target.pid, _window_event(ev, target.wid, target.frame[:2], height))
+
+        return directed
+    if not cursor.enabled():
+        return _post
+    from neo2.core.tools.computer import ax
+
+    wid = ax.click_window_at(x, y)
+    windows = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionIncludingWindow, wid) if wid else None
+    window = windows[0] if windows else {}
+    pid = int(window.get("kCGWindowOwnerPID", 0))
+    bounds = window.get("kCGWindowBounds")
+    if (not wid or not pid or not bounds or window.get("kCGWindowNumber") != wid
+            or ax.click_window_at(x, y) != wid):
+        raise ax.OffLimits("I couldn't verify the target window. Your pointer was left alone.")
+    ax.refuse_off_limits(pid)
+    origin = float(bounds["X"]), float(bounds["Y"])
+    height = Q.CGDisplayBounds(Q.CGMainDisplayID()).size.height
+
+    def send(ev):
+        _post_to_pid(pid, _window_event(ev, wid, origin, height))
+
+    return send
+
+
+def _begin(x, y, kind):
+    send = _mouse_sender(x, y)
+    send(Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (x, y), Q.kCGMouseButtonLeft))
+    cursor.point(x, y, kind)
+    return send
+
+
 def move(x: float, y: float) -> None:
-    _post(Q.CGEventCreateMouseEvent(None, Q.kCGEventMouseMoved, (x, y), Q.kCGMouseButtonLeft))
+    _begin(x, y, "move")
 
 
 def _buttons(button: str):
@@ -269,7 +359,7 @@ def click(x: float, y: float, *, button: str = "left", count: int = 1, mods=()) 
     count = click_count(count)
     flags = mods_flags(mods)
     down, up, btn = _buttons(button)
-    move(x, y)
+    send = _begin(x, y, "click")
     _pause(_MOVE_SETTLE_S)
     for i in range(1, count + 1):
         if i > 1:
@@ -281,8 +371,8 @@ def click(x: float, y: float, *, button: str = "left", count: int = 1, mods=()) 
         if flags:
             Q.CGEventSetFlags(d, flags)
             Q.CGEventSetFlags(u, flags)
-        _post(d)
-        _post(u)
+        send(d)
+        send(u)
     return f"{_COUNT_WORDS[count]}{button.capitalize()}-clicked at ({int(x)}, {int(y)})"
 
 
@@ -302,12 +392,14 @@ _DRAG_REST_S = 0.08
 def drag(x1: float, y1: float, x2: float, y2: float, steps: int = _DRAG_STEPS) -> str:
     x1, y1, x2, y2 = _num(x1, "x1"), _num(y1, "y1"), _num(x2, "x2"), _num(y2, "y2")
     steps = max(1, int(steps))
-    move(x1, y1)
+    if target := background.current():
+        target.check_point(x2, y2)
+    send = _begin(x1, y1, "click")
     _pause(_DRAG_SETTLE_S)
     at = (x1, y1)
     d = Q.CGEventCreateMouseEvent(None, Q.kCGEventLeftMouseDown, at, Q.kCGMouseButtonLeft)
     Q.CGEventSetIntegerValueField(d, Q.kCGMouseEventClickState, 1)
-    _post(d)
+    send(d)
     try:  # once the button is down, it always comes up again — whatever goes wrong on the way
         _pause(_DRAG_HOLD_S)
         dx, dy = x2 - x1, y2 - y1
@@ -321,15 +413,124 @@ def drag(x1: float, y1: float, x2: float, y2: float, steps: int = _DRAG_STEPS) -
         for p in points:
             ev = Q.CGEventCreateMouseEvent(None, Q.kCGEventLeftMouseDragged, p, Q.kCGMouseButtonLeft)
             Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventClickState, 1)
-            _post(ev)
+            send(ev)
+            cursor.point(*p, "drag")
             at = p
             _pause(span / len(points))
         _pause(_DRAG_REST_S)
     finally:
         u = Q.CGEventCreateMouseEvent(None, Q.kCGEventLeftMouseUp, at, Q.kCGMouseButtonLeft)
         Q.CGEventSetIntegerValueField(u, Q.kCGMouseEventClickState, 1)
-        _post(u)
+        send(u)
+        cursor.point(*at, "drop")
     return f"Dragged ({int(x1)},{int(y1)}) → ({int(x2)},{int(y2)})"
+
+
+class ForegroundPen:
+    """Short-lived, web canvas only. A browser can read held buttons from the session
+    rather than the process-directed event. Never reacquire focus or chase the user.
+    """
+
+    def __init__(self, target, surface, box):
+        self.target, self.surface, self.box = target, surface, box
+        self.last = mouse_position()
+        self.down = False
+
+    def prepare(self, ev):
+        """Return the new pointer state to commit only after a successful post."""
+        from neo2.core.tools.computer import ax, focus
+
+        kind = Q.CGEventGetType(ev)
+        pt = Q.CGEventGetLocation(ev)
+        point = float(pt.x), float(pt.y)
+        actual = mouse_position()
+        if kind == Q.kCGEventLeftMouseUp:
+            if self.down:
+                # Release our drag even after cancellation, without moving back
+                # to a stale coordinate if the user has taken the pointer.
+                if math.dist(actual, self.last) > 2:
+                    Q.CGEventSetLocation(ev, actual)
+                    point = actual
+                return point, False
+            return None
+        allowed = (Q.kCGEventLeftMouseDragged,) if self.down else (Q.kCGEventMouseMoved, Q.kCGEventLeftMouseDown)
+        if (kind not in allowed or background.current() is not self.target
+                or not ax._inside(*point, self.box) or not self.target.contains(*point)
+                or focus.front_app()[1] != self.target.pid
+                or ax.click_window_at(*point) != self.target.wid
+                or not ax._same(ax._element_at(*point), self.surface)):
+            raise ax.OffLimits(background.LOST)
+        state = Q.kCGEventSourceStateCombinedSessionState
+        if (math.dist(actual, self.last) > 2 or math.dist(mouse_position(), self.last) > 2
+                or any(Q.CGEventSourceButtonState(state, b) for b in (1, 2))
+                or bool(Q.CGEventSourceButtonState(state, 0)) != self.down):
+            raise ValueError("I stopped drawing because the pointer moved or a mouse button changed.")
+        return point, kind != Q.kCGEventMouseMoved
+
+
+def ink_stroke(target, surface, points, cancel: threading.Event, validate: Callable[[], None],
+               *, pen: ForegroundPen | None = None) -> None:
+    """A continuous stroke on a verified AX surface. Keep the same PID and window through release."""
+    from neo2.core.tools.computer import ax
+
+    path = [(_num(x, "x"), _num(y, "y")) for x, y in points]
+    if (not target or not surface or background.current() is not target or len(path) < 2
+            or not all(target.contains(*p) for p in path)):
+        raise ax.OffLimits(background.LOST)
+    at = path[0]
+    if pen is not None:
+        if pen.target is not target or not ax._same(pen.surface, surface):
+            raise ax.OffLimits(background.LOST)
+        target.check_point(*at)
+        send = partial(_post, pen=pen)
+    else:
+        send = _mouse_sender(*at, bound=target)
+
+    def check(point):
+        if cancel.is_set() or background.current() is not target:
+            raise ax.OffLimits(background.LOST)
+        if not ax._same(ax._element_at(*point), surface) or cancel.is_set():
+            raise ax.OffLimits("I stopped because the drawing was cancelled or the canvas changed.")
+
+    def event(kind, point):
+        ev = Q.CGEventCreateMouseEvent(None, kind, point, Q.kCGMouseButtonLeft)
+        Q.CGEventSetFlags(ev, 0)  # don't inherit a held shortcut modifier
+        if kind != Q.kCGEventMouseMoved:
+            Q.CGEventSetIntegerValueField(ev, Q.kCGMouseEventClickState, 1)
+        send(ev)
+
+    check(at)
+    event(Q.kCGEventMouseMoved, at)
+    if pen is not None:
+        _pause(.012)
+    validate()
+    checked = time.monotonic()
+    check(at)
+    try:
+        event(Q.kCGEventLeftMouseDown, at)
+        cursor.point(*at, "point")
+        _pause(.008)
+        for i, point in enumerate(path[1:], 1):
+            if time.monotonic() - checked >= .08:
+                validate()
+                checked = time.monotonic()
+            check(point)
+            event(Q.kCGEventLeftMouseDragged, point)
+            at = point
+            cursor.point(*at, "drag")
+            # Window servers may coalesce events within a frame. Let the receiver
+            # paint sharp corners and the endpoint before the next direction.
+            pause = .018
+            if i + 1 < len(path):
+                prev, nxt = path[i-1], path[i+1]
+                dx, dy = point[0] - prev[0], point[1] - prev[1]
+                ux, uy = nxt[0] - point[0], nxt[1] - point[1]
+                if dx*ux + dy*uy > .88 * math.hypot(dx, dy) * math.hypot(ux, uy):
+                    pause = .006
+            _pause(pause)
+    finally:
+        event(Q.kCGEventLeftMouseUp, at)
+        cursor.point(*at, "drop")
 
 
 def scroll(x: float, y: float, dy: int = -5, dx: int = 0) -> str:
@@ -337,13 +538,13 @@ def scroll(x: float, y: float, dy: int = -5, dx: int = 0) -> str:
     carries the point (an event without one is taken where the pointer was a moment before)."""
     x, y = _num(x, "x"), _num(y, "y")
     dy, dx = int(_num(dy, "dy")), int(_num(dx, "dx"))
-    move(x, y)
+    send = _begin(x, y, "scroll")
     _pause(_SCROLL_SETTLE_S)
     ev = Q.CGEventCreateScrollWheelEvent(None, Q.kCGScrollEventUnitLine, 2, dy, dx)
     place = getattr(Q, "CGEventSetLocation", None)  # (a stand-in Quartz may not place events)
     if place is not None:
         place(ev, (x, y))
-    _post(ev)
+    send(ev)
     return f"Scrolled {'down' if dy < 0 else 'up'} {abs(dy)} at ({int(x)},{int(y)})"
 
 
@@ -424,18 +625,43 @@ def chunks(text: str, units: int = _CHUNK_UNITS) -> list[str]:
     return out
 
 
-def type_text(text: str, *, chunk: int = _CHUNK_UNITS, delay: float = 0.01) -> str:
+def _key_pair(down, up, hold=0.0):
+    send: Callable[[Any], None]
+    target = background.current()
+    if target:
+        target.require()
+        send = partial(_post_to_pid, target.pid)
+    else:
+        send = _post
+    send(down)
+    try:
+        if hold:
+            _pause(hold)
+    finally:
+        send(up)
+
+
+def type_text(text: str, *, chunk: int = _CHUNK_UNITS, delay: float = 0.004) -> str:
     """Type Unicode text into the focused element (keyboard-layout independent), in pieces of at
     most ``chunk`` UTF-16 units that never split a character."""
     pieces = chunks(text, max(1, min(int(chunk), _CHUNK_UNITS)))
+    target = background.current()
+    field = target.focus() if target else None
     for k, piece in enumerate(pieces):
+        if target:
+            from neo2.core.tools.computer import ax
+
+            if field is None or not ax._same(field, target.focus()) or ax.secure(field):
+                raise ax.OffLimits("The selected text field changed. I stopped typing.")
         n16 = _units(piece)
         d = Q.CGEventCreateKeyboardEvent(None, 0, True)
+        # A summon shortcut may still have modifiers down. This is literal text.
+        Q.CGEventSetFlags(d, 0)
         Q.CGEventKeyboardSetUnicodeString(d, n16, piece)
-        _post(d)
         u = Q.CGEventCreateKeyboardEvent(None, 0, False)
+        Q.CGEventSetFlags(u, 0)
         Q.CGEventKeyboardSetUnicodeString(u, n16, piece)
-        _post(u)
+        _key_pair(d, u)
         if k < len(pieces) - 1:
             _pause(delay)
     return f"Typed {len(text)} characters"
@@ -448,6 +674,7 @@ def type_text(text: str, *, chunk: int = _CHUNK_UNITS, delay: float = 0.01) -> s
 # the main thread (macOS asserts it), so :func:`refresh_layout` reads them there and a hotkey on a
 # worker thread uses what it read. Named keys (return, arrows, F-keys) are the same on every layout.
 _layout: tuple[str, dict[str, int]] | None = None
+_shift_layout: tuple[str, dict[str, int]] | None = None
 _layout_lock = threading.Lock()
 
 
@@ -461,7 +688,7 @@ def _layout_id() -> str:
         return ""
 
 
-def _tis_letters() -> tuple[str, dict[str, int]] | None:
+def _tis_letters(*, shifted: bool = False) -> tuple[str, dict[str, int]] | None:
     """(layout id, character → keycode) of the current ASCII-capable layout. Main thread only."""
     cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
     carbon = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
@@ -492,34 +719,37 @@ def _tis_letters() -> tuple[str, dict[str, int]] | None:
         keys: dict[str, int] = {}
         for code in range(128):
             dead, n, out = ctypes.c_uint32(0), ctypes.c_ulong(0), (ctypes.c_uint16 * 4)()
-            # kUCKeyActionDisplay, no modifiers, no dead keys
-            if carbon.UCKeyTranslate(layout, code, 3, 0, kbd, 1, ctypes.byref(dead), 4, ctypes.byref(n), out) != 0:
+            # kUCKeyActionDisplay, Carbon shiftKey >> 8 when requested, no dead keys
+            if carbon.UCKeyTranslate(layout, code, 3, 2 if shifted else 0, kbd, 1, ctypes.byref(dead), 4, ctypes.byref(n), out) != 0:
                 continue
-            if n.value == 1 and (ch := chr(out[0]).lower()).isprintable() and not ch.isspace():
-                keys.setdefault(ch, code)
+            if n.value == 1 and (ch := chr(out[0])).isprintable() and not ch.isspace():
+                keys.setdefault(ch if shifted else ch.lower(), code)
         return name, keys
     finally:
         cf.CFRelease(src)
 
 
-def refresh_layout() -> bool:
+def refresh_layout(*, keystrokes: bool = False) -> bool:
     """Read the current keyboard layout's character keys — on the main thread only (the event
     loop's), where the Text Input Sources calls may run; elsewhere nothing is read (False)."""
-    global _layout
+    global _layout, _shift_layout
     if threading.current_thread() is not threading.main_thread():
         return False
     now = _layout_id()
     with _layout_lock:
-        if _layout is not None and _layout[0] == now and now:
+        if (_layout is not None and _layout[0] == now and now
+                and (not keystrokes or (_shift_layout and _shift_layout[0] == now))):
             return True
     try:
         got = _tis_letters()
+        shifted = _tis_letters(shifted=True) if keystrokes and got else None
     except Exception:  # noqa: BLE001 - can't read it: the US positions stay
         got = None
     if not got or len(got[1]) < 30:
         return False
     with _layout_lock:
         _layout = (now or got[0], got[1])
+        _shift_layout = (now or got[0], shifted[1]) if shifted and shifted[0] == got[0] else None
     return True
 
 
@@ -531,6 +761,63 @@ def keycode(key: str) -> int:
         if got is not None and key in got[1] and (not got[0] or got[0] == _layout_id()):
             return got[1][key]
     return _KEYCODES[key]
+
+
+def _printable_keys() -> dict[str, tuple[int, int]]:
+    """Take one layout snapshot for a passage. Only literal keys and Shift are allowed."""
+    shift = _MODS["shift"]
+    base = {k: code for k, code in _KEYCODES.items() if len(k) == 1}
+    keys = {k: (code, 0) for k, code in base.items()}
+    keys.update({k.upper(): (code, shift) for k, code in base.items() if k.islower()})
+    keys.update({symbol: (base[k], shift) for symbol, k in _SHIFTED.items()})
+    with _layout_lock:
+        layout, shifted = _layout, _shift_layout
+    if layout and (not layout[0] or layout[0] == _layout_id()):
+        # Some layouts put numbers on Shift and punctuation on unshifted keys.
+        # Ignore duplicates from the number pad and non-printing function keys.
+        printable = set(base.values()) | {10}  # ISO section key
+        direct = {k: code for k, code in layout[1].items() if code in printable}
+        keys.update({k.upper(): (code, shift) for k, code in direct.items() if k.islower()})
+        if shifted and shifted[0] == layout[0]:
+            keys.update({k: (code, shift) for k, code in shifted[1].items() if code in printable})
+        keys.update({k: (code, 0) for k, code in direct.items()})
+    keys[" "] = (_KEYCODES["space"], 0)
+    return keys
+
+
+def type_keystrokes(text: str, *, pid: int, focused: Callable[[], bool], cancel: threading.Event) -> int:
+    """Type one key pair per grapheme to one process. The caller pins and checks the field.
+
+    Validate the entire line up front. Nothing can synthesize a Return, navigation key or
+    shortcut. Set the text as well as the physical key for layouts and Unicode-only characters.
+    """
+    from neo2.core.tools.computer import ax
+
+    if pid <= 0 or not text or any(not c.isprintable() and c != "\u200d" for c in text):
+        raise ValueError("I need one line of printable text and a selected app.")
+    keys = _printable_keys()
+    pieces = [(ch, _units(ch), keys.get(ch, (0, 0))) for ch in clusters(text)]
+    if any(size > _CHUNK_UNITS for _, size, _ in pieces):
+        raise ValueError("One character is too long for a single keystroke.")
+    target = background.current()
+    if target and target.pid != pid:
+        raise ax.OffLimits(background.LOST)
+    for i, (ch, size, (code, flags)) in enumerate(pieces):
+        if cancel.is_set():
+            raise ax.OffLimits("Typing was stopped.")
+        if target and i % _CHUNK_UNITS == 0:
+            target.require()
+        down = Q.CGEventCreateKeyboardEvent(None, code, True)
+        up = Q.CGEventCreateKeyboardEvent(None, code, False)
+        for event in (down, up):
+            Q.CGEventSetFlags(event, flags)
+            Q.CGEventKeyboardSetUnicodeString(event, size, ch)
+        if not focused() or cancel.is_set():
+            raise ax.OffLimits("Typing stopped before the next key. Check the selected field.")
+        _post_to_pid(pid, down)
+        # If cancelled during key-down, still release that same key in the same app.
+        _post_to_pid(pid, up)
+    return len(pieces)
 
 
 def parse_chord(combo: str) -> tuple[int, str]:
@@ -585,7 +872,5 @@ def hotkey(combo: str) -> str:
     u = Q.CGEventCreateKeyboardEvent(None, code, False)
     Q.CGEventSetFlags(d, flags)
     Q.CGEventSetFlags(u, flags)
-    _post(d)
-    _pause(_KEY_HOLD_S)
-    _post(u)
+    _key_pair(d, u, _KEY_HOLD_S)
     return f"Pressed {combo}"

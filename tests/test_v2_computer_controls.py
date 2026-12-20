@@ -796,3 +796,25 @@ def test_typed_text_that_shows_a_moment_late_is_not_called_lost(monkeypatch):
     monkeypatch.setattr(ax, "focused_element_text", lambda: "Shopping list")  # it never arrives
     out = run("type_text", {"text": "milk"}, ToolContext(user_text="type milk"))
     assert not out.ok and "couldn't confirm" in out.text and "somewhere else" not in out.text
+
+
+def test_empty_text_field_is_checked_without_retyping(monkeypatch):
+    import neo2.core.tools.computer as comp
+
+    async def focused_ok():
+        return None, False
+
+    field = object()
+    typed = []
+    monkeypatch.setattr(comp, "_ensure_text_focus", focused_ok)
+    monkeypatch.setattr(ax, "frontmost_app", lambda: ("Notes", 5))
+    monkeypatch.setattr(ax, "focused_role", lambda: ("AXTextField", ""))
+    monkeypatch.setattr(ax, "focused_empty_field", lambda: field)
+    monkeypatch.setattr(ax, "field_has_text", lambda el: False)
+    monkeypatch.setattr(inp, "type_text", lambda t, **k: typed.append(t) or "ok")
+    out = run("type_text", {"text": "hello"}, ToolContext(origin="user", user_text="type hello"))
+    assert not out.ok and "couldn't confirm" in out.text
+    assert typed == ["hello"]
+    monkeypatch.setattr(ax, "field_has_text", lambda el: el is field)
+    assert run("type_text", {"text": "world"}).ok
+    assert typed == ["hello", "world"]

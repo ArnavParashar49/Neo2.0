@@ -76,6 +76,7 @@ class Pending:
     key: str = ""  # hash of tool + params + summary + detail: what an approval covers
     task: str = ""  # the task that asked (grants.current()); "" = a direct command
     target: grants.Target | None = None  # what it acts on, when a yes for this task could cover it
+    reads: int = 0  # untrusted reads at staging, before any delay at the card
 
 
 class Gate:
@@ -119,6 +120,7 @@ class _Approval:
     key: str = ""
     gate: Gate | None = None  # the gate whose card this approves: no other gate honours it
     via: dict[str, Any] | None = None  # who approved, through which channel (audited)
+    for_task: bool = False
     # Its approved() block is over. A task started inside the block still holds it (asyncio copies
     # the context variable into every task): spent, it approves nothing there.
     spent: bool = False
@@ -226,7 +228,7 @@ def audit(
     """Best-effort append; never raises. Kept to ~1 MB plus one older file, at most 180 days.
 
     `via`: who approved or declined, through which channel. It and the gate's agent name are
-    added only when set, so NEO.app's lines stay exactly as they were."""
+    added only when set."""
     g = gate or _gate()
     try:
         rec: dict[str, Any] = {
@@ -348,17 +350,18 @@ def stage(
     g = _gate()
     params = clean(params)
     key = op_key(tool, params, summary, detail)
-    if _peek(g) is not None and g.pending is not None and g.pending.key == key:
-        # asked again: same card, same id
-        _collect(g.pending.action_id)
-        return Halt(f"{NEEDS_CONFIRM}: {summary} — Should I go ahead?", g.pending.action_id)
+    pending = _peek(g)
+    if pending and pending.key == key and pending.task == grants.current() and pending.target == target:
+        # Only a retry by the same task, with the same permissions, can reuse this card.
+        _collect(pending.action_id)
+        return Halt(f"{NEEDS_CONFIRM}: {summary} — Should I go ahead?", pending.action_id)
     if g.pending:
         audit(g.pending.action_id, g.pending.tool, g.pending.params, "superseded", gate=g)
         _announce("confirm_done", action_id=g.pending.action_id, outcome="superseded")
     aid = f"{tool}:{secrets.token_hex(8)}"
     g.pending = Pending(
         action_id=aid, tool=tool, params=dict(params), summary=summary, detail=detail, key=key,
-        task=grants.current(), target=target,
+        task=grants.current(), target=target, reads=grants.reads(),
     )
     audit(aid, tool, params, "staged", gate=g)
     _collect(aid)
@@ -381,7 +384,7 @@ def _peek(g: Gate) -> Pending | None:
 
 
 @contextmanager
-def approved(aid: str, *, via: dict[str, Any] | None = None) -> Iterator[None]:
+def approved(aid: str, *, via: dict[str, Any] | None = None, for_task: bool = False) -> Iterator[None]:
     """The user said yes to exactly this action: the call made inside may go ahead.
 
     A context variable, so it covers only the task that re-invokes the tool — another job running
@@ -390,7 +393,7 @@ def approved(aid: str, *, via: dict[str, Any] | None = None) -> Iterator[None]:
     whether or not a gate consumed it. It approves only this conversation's card (the gate it
     was given in). `via`: who said yes, through which channel — audited."""
     g = _gate()
-    approval = _Approval(aid, gate=g, via=via)
+    approval = _Approval(aid, gate=g, via=via, for_task=for_task)
     token = _approved.set(approval)
     try:
         yield
@@ -414,7 +417,7 @@ def _consume_now(g: Gate, aid: str, *, via: dict[str, Any] | None = None) -> dic
     return p.params
 
 
-def consume(key: str) -> dict[str, Any] | None:
+def consume(key: str, *, target: grants.Target | None = None) -> dict[str, Any] | None:
     """Release the staged params — only inside :func:`approved` for the pending action, and only
     when the call rebuilt exactly the operation the card showed (same `op_key`)."""
     approval = held()
@@ -427,6 +430,12 @@ def consume(key: str) -> dict[str, Any] | None:
         return approval.released if approval.key == key else None  # a second gate on the same call
     if not g.pending or g.pending.action_id != approval.action_id or g.pending.key != key:
         return None
+    p = g.pending
+    if (approval.for_task and p.task == grants.current() and p.target == target
+            and p.reads == grants.reads() and "task" in grants.offered(p.task, target)):
+        # Issue the grant only after the original action has matched, never
+        # because a client supplied "task" while a different call was staged.
+        grants.grant(p.task, p.tool, target, p.action_id)
     approval.key = key
     released = _consume_now(g, approval.action_id, via=approval.via)
     approval.released = released
@@ -499,11 +508,15 @@ def gated(
     # An embedded agent always asks: its confirmation is pinned on (config.LibrarySettings).
     if not settings().confirm_destructive and not always and not runtime.library_bound():
         return params
-    released = consume(op_key(tool, params, summary, detail))
+    if always:
+        target = None  # an always-ask action can never offer a task grant
+    released = consume(op_key(tool, params, summary, detail), target=target)
     if released is not None:
         grants.ran_under(grants.for_card(approving()))  # the card answered "for this task" itself
         return released
-    if target is not None and not always and (g := grants.covering(tool, target)) is not None:
+    # While rebuilding the approved action, even a task grant must not make a
+    # changed operation pass as the one shown on the card.
+    if target is not None and not always and held() is None and (g := grants.covering(tool, target)) is not None:
         audit(f"{tool}:{secrets.token_hex(8)}", tool, params, f"ran under the task grant of {g.action_id} ({g.app})")
         grants.ran_under(g)
         return params

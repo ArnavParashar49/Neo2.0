@@ -17,6 +17,44 @@ from neo2.core import effects
 _PROMPT_EVERY_S = 24 * 3600
 
 
+def _shell_identifier() -> str:
+    """The parent app owns the grants even though this process is Python."""
+    if sys.platform != "darwin" or not os.environ.get("NEO_LAUNCHED_BY_APP"):
+        return ""
+    try:
+        from AppKit import NSRunningApplication
+
+        parent = NSRunningApplication.runningApplicationWithProcessIdentifier_(os.getppid())
+        return str(parent.bundleIdentifier() or "") if parent else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def in_preview() -> bool:
+    return _shell_identifier() == "com.arnav.neo.preview"
+
+
+def realtime_shell(*, opt_in: bool) -> bool:
+    """Release users can opt in without changing app identity or granting Preview access."""
+    identifier = _shell_identifier()
+    return identifier == "com.arnav.neo.preview" or (opt_in and identifier == "com.arnav.neo")
+
+
+def preview_ax_help() -> str:
+    """A changed ad-hoc signature can leave an enabled switch for an obsolete build."""
+    try:
+        import Quartz as Q
+
+        if Q.CGPreflightPostEventAccess():
+            return "macOS accepted input access. Quit and reopen NEO Preview to refresh Accessibility."
+    except Exception:  # noqa: BLE001
+        pass
+    return (
+        "Enable NEO Preview in System Settings → Privacy & Security → Accessibility. "
+        "If it's already on, remove the old entry, add the current NEO Preview.app and reopen it."
+    )
+
+
 def missing() -> list[str]:
     if sys.platform != "darwin":
         return []

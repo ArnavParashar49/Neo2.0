@@ -242,13 +242,18 @@ async def _open_given(ch: Choice) -> Result:
 
 
 async def _open_app(app: App) -> Result:
+    from neo2.core.agent import grounding
     from neo2.core.agent.confirm import ask_user
-    from neo2.core.tools.computer import apps
+    from neo2.core.tools.computer import apps, background
 
-    if why := await start(app):
-        run.record(KIND, app.bundle_id, "open", Outcome(False, why))
-        return Result(f"Error: {why}", False)
-    front, real, _pid = await bring_front(app)
+    if (not background.current() and grounding.enabled()
+            and (pid := await asyncio.to_thread(apps.ready_pid, app.name, app.bundle_id))):
+        front, real = await apps.bring_pid_front(pid)
+    else:
+        if why := await start(app):
+            run.record(KIND, app.bundle_id, "open", Outcome(False, why))
+            return Result(f"Error: {why}", False)
+        front, real, _pid = await bring_front(app)
     apps.set_target(real)
     # kept behind another app is macOS's doing, not the app's
     run.record(KIND, app.bundle_id, "open", Outcome(front, "", reason="" if front else "needs_user"))

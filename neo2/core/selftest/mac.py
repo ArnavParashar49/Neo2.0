@@ -147,10 +147,20 @@ class Tap:
 class Mac:
     """The real Mac. Every method that touches it refuses while real effects are off (neo2.core.effects)."""
 
+    def __init__(self, *, lifetime_s: int = 120):
+        self.lifetime_s = lifetime_s
+
     def trusted(self) -> bool:
         from neo2.core.tools.computer import ax
 
+        ax.prepare_hit_testing()
         return bool(ax.is_trusted())
+
+    def click_window_at(self, x: float, y: float) -> int | None:
+        _no_effects_here()
+        from neo2.core.tools.computer import ax
+
+        return ax.click_window_at(x, y)
 
     def can_capture(self) -> bool:
         _no_effects_here()
@@ -162,6 +172,7 @@ class Mac:
         """Start the test window (neo2.core.selftest.testwin) as NEO's own child process."""
         _no_effects_here()
         cmd = [sys.executable, "-m", "neo2.core.selftest.testwin", "--log", str(log), "--tag", tag, "--parent", str(os.getpid())]
+        cmd.extend(["--lifetime", str(self.lifetime_s)])
         with open(log.with_suffix(".stderr"), "wb") as err:
             proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err, close_fds=True)
         return Child(proc)
@@ -264,6 +275,26 @@ class Mac:
         import Quartz as Q
 
         Q.CGEventPost(Q.kCGHIDEventTap, ev)
+
+    def release_direct(self, pid: int, ev: Any, wid: int = 0, bounds: Rect | None = None) -> None:
+        """Release only the key or button previously pressed in the isolated test app."""
+        _no_effects_here()
+        import Quartz as Q
+
+        from neo2.core.tools.computer import input as inp
+
+        if not any((not wid or w["number"] == wid) and w["pid"] == pid for w in self.windows()):
+            return
+        if Q.CGEventGetType(ev) == Q.kCGEventKeyUp:
+            up = ev
+        elif wid and bounds and Q.CGEventGetType(ev) in (Q.kCGEventLeftMouseUp, Q.kCGEventRightMouseUp, Q.kCGEventOtherMouseUp):
+            height = Q.CGDisplayBounds(Q.CGMainDisplayID()).size.height
+            up = inp._window_event(ev, wid, bounds[:2], height)
+        else:
+            raise ValueError("only key and mouse releases are allowed")
+        tag = Q.kCGEventSourceUserData
+        Q.CGEventSetIntegerValueField(up, tag, Q.CGEventGetIntegerValueField(ev, tag))
+        Q.CGEventPostToPid(pid, up)
 
     def tap(self, on_event: Callable[[int, Any], None]) -> Tap | None:
         _no_effects_here()

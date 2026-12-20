@@ -135,6 +135,7 @@ class Speaker:
 
     def __init__(self, rate: int = OUT_RATE) -> None:
         self.rate = rate
+        self._soft_interrupt = bool(getattr(settings(), "_realtime_preview", False))
         self._q: queue.Queue[np.ndarray | None] = queue.Queue()
         self._stream: sd.OutputStream | None = None
         self._io = threading.Lock()  # the writer thread vs. a device switch
@@ -187,9 +188,14 @@ class Speaker:
             if gen == self._gen:
                 self.playing.set()
                 try:
-                    with self._io:
-                        if self._stream is not None:
-                            self._stream.write(chunk)
+                    # Preview keeps the device running. Check for interruption
+                    # between short writes, including inside a large TTS chunk.
+                    step = max(1, self.rate // 50) if self._soft_interrupt else max(1, len(chunk))
+                    for pos in range(0, len(chunk), step):
+                        with self._io:
+                            if self._stream is None or self._closed or gen != self._gen:
+                                break
+                            self._stream.write(chunk[pos:pos+step])
                 except Exception:  # noqa: BLE001 — a device switch mid-write: drop the chunk
                     pass
             try:
@@ -216,7 +222,9 @@ class Speaker:
             except queue.Empty:
                 break
         st = self._stream
-        if st is not None:
+        # PortAudio abort/start can lock up against a CoreAudio device callback
+        # and wedge the event loop, even for an unrelated typed screen task.
+        if st is not None and not self._soft_interrupt:
             try:
                 st.abort()  # stop the sound now (a write in progress returns)
             except Exception:  # noqa: BLE001
@@ -593,14 +601,20 @@ class OnDemandMic:
             self._mic_lock = asyncio.Lock()
         return self._mic_lock
 
-    def _mic_begin(self) -> None:
+    async def _mic_begin(self) -> None:
         """The voice starts: the microphone opens now only if "Neo" is listened for."""
         if settings().wake_word:
-            self.mic.start()
-        else:
-            self._mic_parked = True
-            self._mic_resumed().clear()
-            print("[voice] wake word off: the microphone opens only when summoned")
+            from neo2.core.voice import devices
+
+            await devices.authorize_mic()
+            if self._mic_shut:
+                return
+            if settings().wake_word:  # the user can switch it off during the prompt
+                self.mic.start()
+                return
+        self._mic_parked = True
+        self._mic_resumed().clear()
+        print("[voice] wake word off: the microphone opens only when summoned")
 
     def _mic_end(self) -> None:
         """The voice closes."""
@@ -616,7 +630,12 @@ class OnDemandMic:
                 return False
             if not self._mic_parked:
                 return True
+            from neo2.core.voice import devices
+
             try:
+                await devices.authorize_mic()
+                if self._mic_shut:
+                    return False
                 await asyncio.to_thread(self.mic.start)
             except Exception as e:  # noqa: BLE001 — no input device, or macOS said no
                 print(f"[voice] couldn't open the microphone: {str(e)[:120]}")

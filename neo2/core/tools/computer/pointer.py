@@ -42,16 +42,16 @@ from typing import Any
 
 from neo2.core.agent.registry import USERS_WORDS, Effect, ToolContext, fence
 from neo2.core.decide._objc import pooled
-from neo2.core.tools.computer import apps, ax, screen, wait
+from neo2.core.tools.computer import apps, ax, background, screen, wait
 
 SETTLE_S = 0.12  # after bringing an app forward (or raising a window), before the input
 KEY_S = 1.0  # at most this long for an app brought forward to be active with its window key
-HOVER_S = 0.1  # the pointer rests where the input will be this long before the first look
-LOOK_S = 0.15  # after the input, the first look at what changed (most changes start at once)…
-LOOK_AGAIN_S = 0.85  # …and once more when nothing had yet (a page that loads, a slow redraw)
-POLL_S = 0.04  # after a key or a press: a look at the window, sheet and focus this often…
+HOVER_S = 0.06  # let hover feedback paint before the baseline picture
+LOOK_S = 0.09  # after the input, the first look at what changed (most changes start at once)…
+LOOK_AGAIN_S = 0.91  # …same one-second deadline for a slow page or redraw
+POLL_S = 0.025  # after a key or a press: a look at the window, sheet and focus this often…
 SCENE_WAIT_S = 0.4  # …for at most this long, done at the first change
-SCENE_POLL_S = 0.04  # while waiting for a look at the picture: the scene (cheap) this often
+SCENE_POLL_S = 0.02  # while waiting for a look at the picture: the scene (cheap) this often
 
 
 class Refused(Exception):
@@ -81,6 +81,7 @@ class Shot:
     # A window's own picture: the parts other windows were over on the screen (screen points) —
     # what it shows there isn't what a click there lands on.
     covered: tuple[tuple[float, float, float, float], ...] = ()
+    window_id: int = 0  # a window-specific shot must still point to that window
 
     def to_screen(self, ix: float, iy: float) -> tuple[float, float]:
         return self.x0 + ix * self.ppp, self.y0 + iy * self.ppp
@@ -95,8 +96,8 @@ _KEEP_SHOTS = 12
 _RUN = secrets.token_hex(2)
 
 
-def remember(x0: float, y0: float, ppp: float, w: int, h: int, covered=()) -> Shot:
-    s = Shot(f"s{next(_shot_ids)}-{_RUN}", float(x0), float(y0), float(ppp), int(w), int(h), tuple(covered or ()))
+def remember(x0: float, y0: float, ppp: float, w: int, h: int, covered=(), *, window_id: int = 0) -> Shot:
+    s = Shot(f"s{next(_shot_ids)}-{_RUN}", float(x0), float(y0), float(ppp), int(w), int(h), tuple(covered or ()), window_id)
     with _shots_lock:
         _shots[s.id] = s
         while len(_shots) > _KEEP_SHOTS:
@@ -615,11 +616,19 @@ def numeric(a: dict, ctx: ToolContext, tool: str = "click", end: str = "") -> Ai
                 )
             pt = _norm_to_screen(shot, (xmin + xmax) / 2, (ymin + ymax) / 2)
             aimed = Aim(pt, "box", shot, f"the middle of box_2d [{ymin:g}, {xmin:g}, {ymax:g}, {xmax:g}] of {shot.id}")
-    if shot is not None and screen.covered_at(shot.covered, *aimed.point):
+    bound = background.current()
+    if bound and shot is not None:
+        if shot.window_id != bound.wid or not bound.contains(*aimed.point):
+            raise Refused("Error: that picture isn't from the selected window.")
+    elif shot is not None and screen.covered_at(shot.covered, *aimed.point):
         raise Refused(
             f"Error: that spot of {shot.id} was under another window when the picture was taken — a click "
             "there would land on that window. Bring the app forward (activate_app) and take a new screenshot."
         )
+    if not bound and shot is not None and shot.window_id:
+        current = ax.click_window_at(*aimed.point)
+        if current is not None and current != shot.window_id:
+            raise Refused(f"Error: that spot of {shot.id} no longer targets the same window. Take a new screenshot.")
     _on_screen([aimed.point], blind=blind_ctx)
     return aimed
 
@@ -750,6 +759,10 @@ async def probe(pts: list[tuple[float, float]]) -> Target:
     """What's under each point. Refuses NEO's own window, and a window a sheet is blocking."""
     hits = [await asyncio.to_thread(ax.hit, x, y) for x, y in pts]
     for (x, y), h in zip(pts, hits, strict=True):
+        if (target := background.current()) and (
+            not target.contains(x, y) or h.pid != target.pid or not ax._same(h.window, target.ref) or h.sheet
+        ):
+            raise Refused("Error: I couldn't verify this target in the selected window.")
         if await _protected(h, x, y):  # NEO's own window or a protected app: before anything else
             raise _off_limits()
     if hits[0].sheet:
@@ -773,6 +786,10 @@ async def bring(t: Target, pts: list[tuple[float, float]], *, want_pid: int = 0,
     only activate it. The wait for it is a deadline, over at the first look that sees it."""
     first = here = t.hits[0]
     pid = want_pid or first.pid
+    if target := background.current():
+        if target.pid != pid or not await asyncio.to_thread(target.valid):
+            raise Refused("Error: " + background.LOST)
+        return
     if pid:
         from neo2.core.tools.computer.focus import front_app
 
@@ -1873,10 +1890,13 @@ async def scroll_tool(a: dict, c: ToolContext):
         if got is not None:
             where = [got]
             pts = [got.point]
-            if got.form == "id" and got.pid:
+            if got.form == "id" and got.pid and not background.current():
                 # (a scroll goes to the window under the pointer: another app's window over the element's
                 # middle would take it — a part of the element that shows, else nothing is scrolled)
                 pts = [await asyncio.to_thread(_clear_point, got)]
+        elif target := background.current():
+            x, y, w, h = target.frame
+            pts = [(x + w / 2, y + h / 2)]
         else:
             pts = [await asyncio.to_thread(inp.mouse_position)]  # "scroll down": wherever the pointer is
             h = await asyncio.to_thread(ax.hit, *pts[0])

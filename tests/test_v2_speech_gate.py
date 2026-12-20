@@ -668,3 +668,171 @@ def test_a_yes_to_a_browse_card_answers_it(monkeypatch):
     monkeypatch.setattr(browse, "_asked", {"browser_click:abc"})
     assert _answers("browse", p)  # the model calling browse again after "yes" answers it
     assert not _answers("web_search", p)
+
+
+def test_empty_final_marker_commits_a_growing_payload_once(voice):
+    asyncio.run(feed(voice, heard("type hello", finished=False), heard(" world", finished=False),
+                     heard(""), heard(""), DONE))
+    assert voice.lane == [("type hello world", ["type_text"])]
+    assert not voice.ran
+
+
+@pytest.mark.parametrize("marker", [True, False])
+def test_preview_commits_the_whole_command_once_even_if_finished_is_missing(voice, marker):
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+    asyncio.run(feed(voice, heard("open Notes and type meeting", finished=False),
+                     heard(" at four", finished=marker), DONE))
+    assert voice.lane == [("open Notes and type meeting at four", ["open_app", "type_text"])]
+
+
+@pytest.mark.parametrize("ending", ["stop", "waiting", "model", "interrupted", "rejected"])
+def test_preview_does_not_replay_a_partial_or_handled_command(voice, ending):
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+
+    async def run():
+        ub, mb = await feed(voice, heard("type hello", finished=False))
+        assert not voice.lane
+        if ending == "stop":
+            await voice.interrupt()
+        if ending == "model":
+            await voice._on_message(call("type_text", {"text": "hello"}), ub, mb, voice._live)
+        done = sc(turn_complete=True, interrupted=ending == "interrupted", waiting_for_input=ending == "waiting",
+                  turn_complete_reason="NEED_MORE_INPUT" if ending == "rejected" else None)
+        await voice._on_message(done, ub, mb, voice._live)
+        await asyncio.sleep(.02)
+
+    asyncio.run(run())
+    assert not voice.lane
+
+
+@pytest.fixture
+def window_voice(voice, monkeypatch):
+    from neo2.core.agent import early, screen_task, settle
+    from neo2.core.agent.loop import AgentResult
+    from neo2.core.agent.session import Session
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+    monkeypatch.setattr(settings(), "prefetch_look", True)
+    actor = early.EarlyActor()
+    monkeypatch.setattr(early, "_actor", actor)
+    monkeypatch.setattr(actor, "listening", lambda *a: False)
+
+    async def ready(**kw):
+        return 0
+
+    async def planned(task, ctx, *a, **kw):
+        if task.launch:
+            await actor.settled()
+            assert actor.claim(*task.launch) is not None
+        voice.ran.append(("screen", task.goal))
+        ctx.taint.append("screen")
+        return AgentResult("ok")
+
+    monkeypatch.setattr(screen_task, "run", planned)
+    monkeypatch.setattr(settle, "app_ready", ready)
+    voice._agent_session = Session()
+    return voice
+
+
+@pytest.mark.parametrize("phrase", [
+    "Click the button immediately to the right of Alpha",
+    "Open the shortest class and then start the lesson",
+    "Which option is cheaper on this page",
+    "Complete this test",
+    "Finish the current exercise",
+])
+def test_preview_current_window_owns_the_whole_spoken_request(window_voice, phrase):
+    voice = window_voice
+    asyncio.run(feed(voice, heard(phrase + "."), call("open_app", {"target": "wrong app"}), DONE))
+    assert voice.ran == [("screen", phrase)]
+    assert "screen" in voice._taint
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_preview_youtube_followup_beats_a_model_search(window_voice, finished):
+    voice = window_voice
+
+    async def run():
+        await feed(voice, heard("Open YouTube.", finished=finished),
+                   call("open_url", {"url": "https://www.youtube.com/"}), DONE)
+        await feed(voice, heard("Can you play the first video?", finished=finished),
+                   call("agent_task", {"goal": "play the first video"}, cid="c2"), DONE)
+
+    asyncio.run(run())
+    assert voice.ran == [("open_app", {"target": "YouTube"}), ("screen", "play the first video")]
+
+
+def test_preview_youtube_launch_during_transcription_keeps_the_second_step(window_voice):
+    voice = window_voice
+
+    async def run():
+        ub, mb = await feed(voice, heard("Open YouTube", finished=False),
+                            call("open_url", {"url": "https://www.youtube.com/"}))
+        assert voice.ran == [("open_app", {"target": "YouTube"})]
+        for packet in (heard(" and play the first video."), call("play_music", {"query": "first video"}, "c2"), DONE):
+            await voice._on_message(packet, ub, mb, voice._live)
+        await asyncio.gather(*voice._tool_tasks.values())
+
+    asyncio.run(run())
+    assert voice.ran == [("open_app", {"target": "YouTube"}), ("screen", "play the first video")]
+
+
+def test_stop_cancels_partial_and_its_late_final_marker(voice):
+    async def run():
+        ub, mb = [], []
+        await voice._on_message(heard("open Notes", finished=False), ub, mb, voice._live)
+        await voice.interrupt()
+        await voice._on_message(heard(""), ub, mb, voice._live)
+        await voice._on_message(call("open_app", {"target": "Notes"}), ub, mb, voice._live)
+        await asyncio.sleep(0.02)
+        assert "stopped" in voice._live.responses[0].response["result"]
+
+    asyncio.run(run())
+    assert not voice.ran and not voice.lane
+
+
+@pytest.mark.parametrize("text", ["open Notes and type hello", "click Play", "next tab", "scroll down"])
+def test_cold_typed_controls_do_not_wait_for_a_live_connection(voice, monkeypatch, text):
+    voice._live = None
+    voice._listening = False
+    handled = []
+
+    async def handle(text):
+        handled.append(text)
+
+    async def connect():
+        pytest.fail("opened Live for a fully covered control")
+
+    monkeypatch.setattr(voice, "_ensure_session", connect)
+    monkeypatch.setattr(voice, "_on_text", handle)
+    asyncio.run(voice.send_text(text))
+    assert handled == [text]
+
+
+def test_live_open_while_speaking_then_type_once_from_committed_words(voice, monkeypatch):
+    from neo2.core.agent import early
+    from neo2.core.agent.session import Session
+
+    actor = early.EarlyActor()
+    monkeypatch.setattr(early, "_actor", actor)
+    monkeypatch.setattr(actor, "listening", lambda *a: False)
+    monkeypatch.setattr(early, "_JOIN_S", 0.005)
+    voice._agent_session = Session()
+
+    async def run():
+        ub, mb = [], []
+        for partial in ("open Notes and ", "type welcome"):
+            await voice._on_message(heard(partial, finished=False), ub, mb, voice._live)
+        await asyncio.sleep(0.04)
+        assert voice.ran == [("open_app", {"target": "Notes"})]
+        await voice._on_message(heard(" home"), ub, mb, voice._live)
+        await asyncio.gather(*voice._tool_tasks.values())
+        assert voice.ran[1:] == [("type_text", {"text": "welcome home"})]
+        await voice._on_message(DONE, ub, mb, voice._live)
+
+    asyncio.run(run())

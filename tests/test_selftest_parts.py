@@ -1280,3 +1280,25 @@ def test_the_cli_runs_grounding_only_with_a_grounder(monkeypatch, capsys):
     monkeypatch.setattr(cli, "neo_app_ancestor", lambda *a, **k: "/Applications/NEO.app/Contents/MacOS/neo")
     for test in ("ab", "agent", "grounding"):
         assert cli.main([test]) == 2  # inside NEO: never, whatever the test
+
+
+def test_click_through_overlay_requires_both_window_number_and_ax_owner():
+    bounds = (0, 0, 300, 300)
+    windows = [
+        dict(pid=91, name="Overlay", number=222, alpha=1, bounds=bounds),
+        dict(pid=81, name="Test", number=111, alpha=1, bounds=bounds),
+    ]
+    mac = types.SimpleNamespace(windows=lambda: windows, hit_pid=lambda x, y: 81)
+    watch = watch_mod.Watch(mac, 81, {111: bounds})
+    assert "Overlay" in watch.elsewhere(60, 70)
+    mac.click_window_at = lambda x, y: 111
+    assert watch.elsewhere(60, 70) == ""
+    mac.hit_pid = lambda x, y: 91
+    assert watch.elsewhere(60, 70)
+    mac.hit_pid = lambda x, y: 81
+    for wid in (0, 222, 999):
+        mac.click_window_at = lambda x, y, target=wid: target
+        assert watch.elsewhere(60, 70)
+    windows[1]["pid"] = 71
+    mac.click_window_at = lambda x, y: 111
+    assert watch.elsewhere(60, 70)

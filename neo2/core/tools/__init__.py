@@ -43,6 +43,13 @@ def load_all() -> list[str]:
             loaded.append(m)
         except Exception as e:  # noqa: BLE001 — one broken tool module must not stop startup
             log.warning(f"[tools] failed to load {m}: {e}")
+    # Decorators run on first import. A browser or web module used before
+    # startup must not push native controls out of a small model's tool budget.
+    if "neo2.core.tools.computer" in loaded:
+        from neo2.core.agent.registry import catalog
+        from neo2.core.tools.computer import _TASKS_AFTER, ORDER
+
+        catalog().prioritize((*ORDER[:_TASKS_AFTER], *_TASKS, *ORDER[_TASKS_AFTER:], "selftest_controls"))
     if "neo2.core.tools.tasks" in sys.modules:  # each task kind's tools as its mode shows them
         try:
             sys.modules["neo2.core.tools.tasks"].apply_modes()

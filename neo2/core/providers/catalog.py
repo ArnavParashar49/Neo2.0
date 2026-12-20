@@ -375,7 +375,7 @@ def learned_prices(pid: str, s: Any = None) -> dict[str, tuple[float, float]]:
     """$/M tokens per model, as `pid`'s list gave them (this run's, and those brains.json kept)."""
     out: dict[str, tuple[float, float]] = {}
     st = _settings(s)
-    for model, note in (((getattr(st, "known_models", None) or {}).get(pid) or {}) if st is not None else {}).items():
+    for model, _note in (((getattr(st, "known_models", None) or {}).get(pid) or {}) if st is not None else {}).items():
         if (got := learned(pid, model, st)) is not None and got.price:
             out[model] = got.price
     for (p, model), (_sees, _tools, price) in _LEARNED.items():

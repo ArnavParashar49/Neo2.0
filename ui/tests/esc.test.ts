@@ -109,7 +109,9 @@ test("App.tsx: one window-level Esc for the page, the input's own gone, the shel
   // The confirm card's own Esc is untouched: still a No.
   assert.match(app, /if \(e\.key === "Escape"\) \{ e\.preventDefault\(\); answer\(false\); \}/);
   // "−" still collapses, its title still says Esc.
-  assert.equal(app.split('title="Collapse (Esc)" aria-label="Collapse" onClick={collapse}').length - 1, 3);
+  const shared = app.split("const headActions = (")[1].split("const header =")[0];
+  assert.ok(shared.includes('title="Collapse (Esc)" aria-label="Collapse" onClick={collapse}'));
+  assert.equal(app.split("{headActions}").length - 1, 3, "notch, docked and chat share the same controls");
 });
 
 test("the browser card's tabs menu has its own Esc: it closes, the chat stays (a question still hears it)", () => {

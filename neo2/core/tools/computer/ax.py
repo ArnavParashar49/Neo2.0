@@ -22,6 +22,7 @@ Fast and bounded:
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import re
 import threading
@@ -35,7 +36,7 @@ from AppKit import NSWorkspace
 
 from neo2.core import effects
 from neo2.core.decide._objc import pooled
-from neo2.core.tools.computer import wait
+from neo2.core.tools.computer import background, cursor, wait
 
 # ---- the one door for Accessibility actions -------------------------------------------------------
 # Every AX action NEO takes in another app — a press, a value or the focus set, a window raised —
@@ -69,19 +70,72 @@ def refuse_off_limits(pid: int) -> None:
 
 
 def _through(kind: str, el: Any, name: str, value: Any) -> None:
+    if target := background.current():
+        if kind == "set" and name in _READING_SWITCHES:
+            if pid_of(el) != target.pid:
+                raise OffLimits(background.LOST)
+        else:
+            target.require()
+            tracking_cancel = (kind == "perform" and name == "AXCancel" and value is not None
+                               and (menu := _tracking_menu(target, value)) is not None
+                               and _same(menu, el))
+            if ((not target.owns(el) and not tracking_cancel) or name in {"AXRaise", "AXMain", "AXFrontmost", "AXFocused"}
+                    or secure(el)):
+                raise OffLimits(background.LOST)
     if _watch is not None:
-        _watch(kind, el, name, value)
+        _watch(kind, el, name, value if kind == "set" else None)
     if not (kind == "set" and name in _READING_SWITCHES):
         refuse_off_limits(pid_of(el))
 
 
+def _caret_point(el, selection, bounds):
+    """Ask only for geometry. Treat unsupported or offscreen ranges as unknown."""
+    if selection is None:
+        return None
+    with contextlib.suppress(Exception):
+        err, rect = AS.AXUIElementCopyParameterizedAttributeValue(el, "AXBoundsForRange", selection, None)
+        if not err and rect:
+            ok, box = AS.AXValueGetValue(rect, AS.kAXValueCGRectType, None)
+            if ok and box.size.height > 0:
+                x, y = box.origin.x, box.origin.y + box.size.height / 2
+                if _inside(x, y, bounds):
+                    return x, y
+    return None
+
+
+def _indicate(el, kind: str, geometry=None) -> None:
+    """Only the geometry leaves AX. Many native actions never generate a mouse event."""
+    if not cursor.enabled():
+        return
+    with contextlib.suppress(Exception):  # a missing frame must never cancel an action
+        fields = ("AXPosition", "AXSize")
+        if kind == "type":
+            fields += ("AXRole", "AXSubrole", "AXSelectedTextRange")
+        v = _attrs(el, fields) if geometry is None else geometry
+        if "AXSecureTextField" in (v.get("AXRole"), v.get("AXSubrole")):
+            return
+        pos, size = _pair(v.get("AXPosition"), True), _pair(v.get("AXSize"), False)
+        if pos and size and min(size) > 0:
+            x, y = pos
+            w, h = size
+            at = (x + w / 2, y + h / 2)
+            if kind == "type":
+                at = _caret_point(el, v.get("AXSelectedTextRange"), (x, y, w, h)) or (
+                    x + min(14, w / 2), y + min(16, h / 2)
+                )
+            cursor.point(*at, kind)
+
+
 def perform_action(
-    el: Any, action: str, *, kind: str = "accessibility", what: str = "", timeout: float | None = None
+    el: Any, action: str, *, kind: str = "accessibility", what: str = "", timeout: float | None = None,
+    tracking=None,
 ) -> int:
     """AXUIElementPerformAction through the one door: the AX error code (0 = done). The element
     answers within _PRESS_TIMEOUT_S (a press may take a moment); the app's kept looks go."""
-    _through("perform", el, action, None)
+    _through("perform", el, action, tracking)
     effects.guard(kind, what or f"press {action} in another app's UI", via=AS.AXUIElementPerformAction)
+    if action in {"AXPress", "AXPick", "AXShowMenu", "AXIncrement", "AXDecrement"}:
+        _indicate(el, "click")
     _own_timeout(el, _PRESS_TIMEOUT_S if timeout is None else timeout)
     _forget_el(el)
     try:
@@ -94,6 +148,8 @@ def set_attribute(el: Any, name: str, value: Any, *, kind: str = "accessibility"
     """AXUIElementSetAttributeValue through the one door: the AX error code (0 = done)."""
     _through("set", el, name, value)
     effects.guard(kind, what or f"set {name} in another app's UI", via=AS.AXUIElementSetAttributeValue)
+    if name in {"AXValue", "AXSelectedText"}:
+        _indicate(el, "type")
     _forget_el(el)
     try:
         return AS.AXUIElementSetAttributeValue(el, name, value)
@@ -114,6 +170,7 @@ _INTERACTIVE = {
     "AXTextField",
     "AXTextArea",
     "AXCheckBox",
+    "AXSwitch",
     "AXRadioButton",
     "AXPopUpButton",
     "AXMenuButton",
@@ -375,6 +432,8 @@ def _bounded(el):
 
 def _focused():
     """The element with the keyboard focus (None), answering within _AX_TIMEOUT_S."""
+    if target := background.current():
+        return target.focus()
     el = _attr(_system_wide(), AS.kAXFocusedUIElementAttribute)
     return None if el is None else _bounded(el)
 
@@ -392,10 +451,10 @@ def _attr(el, name: str, default=None):
 
 def _ax_error(v: Any) -> bool:
     """A batched read's stand-in for a value that failed (an AXValue of the error type)."""
-    if getattr(v, "__ax_error__", False):
-        return True
+    # Missing attributes on PyObjC objects can invoke dynamic Objective-C lookup.
+    # Check the actual AX type first, then a Python adapter's static error marker.
     if type(v).__name__ != "AXValueRef":
-        return False
+        return vars(type(v)).get("__ax_error__") is True
     try:
         return AS.AXValueGetType(v) == _AX_ERROR_TYPE
     except Exception:  # noqa: BLE001
@@ -465,7 +524,10 @@ class _Walk:
         self.canvas: list[tuple[Any, str, tuple[float, float, float, float], Element | None]] = []
         self.canvas_min = 0.0  # a childless leaf at least this big (35% of the window) is a candidate
         self.eager = False  # read action names while walking (the gate and click_text look at them)
+        self.geometry = False  # retain unlabelled image bounds in the live control view
         self.early: Callable[[Element], bool] | None = None
+        # A focused reading can defer navigation until it has visited the content.
+        self.deferred: list | None = None
 
     def over(self) -> bool:
         if self.stopped:
@@ -698,9 +760,20 @@ def is_neo(pid: int, name: str = "") -> bool:
         from neo2.core.decide import media
 
         family = media._self_family()
-        return pid in family or media.responsible_pid(pid) in family
+        if pid in family:
+            return True
+        if media.responsible_pid(pid) not in family:
+            return False
     except Exception:  # noqa: BLE001 - can't tell: not NEO's
         return False
+    # macOS also attributes the isolated browser to its launcher. Only a
+    # verified live browser PID can be distinct from the UI in that case.
+    try:
+        from neo2.core.tools.computer import gates, owned_browser
+
+        return not owned_browser.owns(pid) or gates._protected(name, pid)
+    except Exception:  # noqa: BLE001 - retain protection if the distinction cannot be made
+        return True
 
 
 @pooled
@@ -874,6 +947,13 @@ def _walk(
         role = _str(v.get("AXRole"))
         if role in _SKIP_ROLES:
             return
+        if w is not None and w.deferred is not None and (
+            role in {"AXToolbar", "AXTabGroup"} or v.get("AXSubrole") in {
+                "AXLandmarkNavigation", "AXLandmarkBanner", "AXLandmarkContentInfo", "AXSidebar",
+            }
+        ):
+            w.deferred.append((el, depth, box, within))
+            return
         if role in _FLOATING or not clip:
             box = None
         x, y, fw, fh = frame = _frame_of(v)
@@ -888,7 +968,10 @@ def _walk(
         value = _clip_text(_str(v.get("AXValue")))
         subrole = _str(v.get("AXSubrole"))
         shown = fw > 0 and fh > 0
-        interesting = role in _INTERACTIVE and (title or value or role in _ALWAYS_SHOW) and shown
+        # A document canvas can be an unlabelled image. Keep its full bounds
+        # for verification in the live window view, including the clipped part.
+        canvas = role == "AXImage" and w is not None and w.geometry and min(fw, fh) >= 32
+        interesting = role in _INTERACTIVE and (title or value or role in _ALWAYS_SHOW or canvas) and shown
         if role in ("AXWindow", "AXSheet", "AXDialog"):
             interesting = True
         elif role == "AXMenu":
@@ -940,6 +1023,153 @@ def _walk(
         if w is not None and w.stopped:
             return
         _walk(c, depth + 1, out, new_id, box=box, budget=budget, skip=skip, clip=clip, w=w, within=within)
+
+
+def visible_controls(win, seconds: float, *, content_first: bool = True, publish=True, cancel=None) -> list[Element]:
+    """Issue fresh ids in this window only. Give the main view the first share of the walk."""
+    walk = _Walk(seconds, cancel)
+    walk.geometry = True
+    if content_first:
+        walk.deferred = []
+    nodes = [_MAX_NODES]
+    elements: list[Element] = []
+    _walk(win, 0, elements, _new_id, w=walk, budget=nodes)
+    deferred, walk.deferred = walk.deferred or [], None
+    for el, depth, box, within in deferred:
+        if walk.over():
+            break
+        _walk(el, depth, elements, _new_id, w=walk, box=box, within=within, budget=nodes)
+    if walk.blockers:
+        elements = walk.blockers[0].els
+    shown = [e for e in elements if e.visible and min(e.visible[2:]) >= 3
+             and "AXSecureTextField" not in (e.role, e.subrole)]
+    if publish:
+        _issue(shown)
+    return shown
+
+
+@pooled
+def popup_items(control: Element) -> list[Element]:
+    """Native menus are often separate windows. Read only this popup's own children."""
+    if control.role not in {"AXPopUpButton", "AXComboBox"} or control.ref is None:
+        return []
+    walk = _Walk(0.35)
+    items = []
+    for menu in _seq(_attr(control.ref, "AXChildren"))[:8]:
+        if _attr(menu, "AXRole") != "AXMenu" or walk.over():
+            continue
+        for child in _seq(_attr(menu, "AXChildren"))[:100]:
+            if walk.over():
+                break
+            data = _read_text(child, _WALK_ATTRS, walk)
+            if not data or data.get("AXRole") != "AXMenuItem":
+                continue
+            title = _clip_text(_label_words(data))
+            value = _clip_text(_str(data.get("AXValue")))
+            frame = _frame_of(data)
+            if not (title or value) or min(frame[2:]) <= 0:
+                continue
+            items.append(Element(_new_id(), "AXMenuItem", title, value, *frame,
+                                 enabled=data.get("AXEnabled") is not False, ref=child,
+                                 visible=frame, actions=_LazyActions(child)))
+    _issue(items)
+    return items
+
+
+@pooled
+def popup_owns(control: Element, item: Element, pid: int) -> bool:
+    """Verify a selection against the still-open popup, including its live parent and title."""
+    if (not pid or control.role not in {"AXPopUpButton", "AXComboBox"}
+            or pid_of(control.ref) != pid or pid_of(item.ref) != pid or item.role != "AXMenuItem"):
+        return False
+    parent = _attr(item.ref, "AXParent")
+    if _attr(parent, "AXRole") != "AXMenu":
+        return False
+    owner = _attr(parent, "AXParent")
+    if not _same(owner, control.ref):
+        # Some native menus are detached accessibility roots. Only accept the
+        # opener's own child or an on-screen popup that overlaps the live opener,
+        # and require an independent hit on this exact item in the same process.
+        if owner is not None:
+            return False
+        if not any(_same(m, parent) for m in _seq(_attr(control.ref, "AXChildren"))):
+            x, y, w, h = _point_size(control.ref)
+            overlap = _clip((x, y - 6, w, h + 12), _point_size(parent))
+            if min(w, h, *overlap[2:]) <= 0 or not item.visible:
+                return False
+            x, y, w, h = item.visible
+            target = hit(x + w / 2, y + h / 2)
+            if target.pid != pid or not _same(target.el, item.ref):
+                return False
+    if not any(_same(k, item.ref) for k in _seq(_attr(parent, "AXChildren"))):
+        return False
+    v = _read_text(item.ref, _WALK_ATTRS)
+    return bool(v and v.get("AXRole") == item.role and v.get("AXEnabled") is not False
+                and _clip_text(_label_words(v)) == item.title and _frame_of(v) == item.visible
+                and _clip_text(_str(v.get("AXValue"))) == item.value
+                and not in_system_menu(item.ref))
+
+
+def _tracking_menu(target, selection):
+    """Resolve a detached native menu mirrored by a still-focused in-window choice.
+
+    A renderer can expose two menus. The page's AXMenu changes the input, while
+    a separate OS menu continues tracking. Only its AXCancel can cross this
+    boundary. All presses and edits still require the original window.
+    """
+    control, item = selection
+    if (not target.owns(control.ref) or not target.owns(item.ref)
+            or not _same(target.focus(), item.ref) or not _attr(control.ref, "AXExpanded")
+            or not popup_owns(control, item, target.pid)):
+        return None
+    expected = item.title or item.value
+    if not expected or _str(_attr(control.ref, "AXValue")) != expected:
+        return None
+    # This hit is scoped to the app by the current binding. Require the live
+    # opener and its menu to overlap and their option lists to be identical.
+    native = _element_at(*control.center)
+    if not native or _attr(native, "AXRole") != "AXMenuItem" or pid_of(native) != target.pid:
+        return None
+    menu = _attr(native, "AXParent")
+    if (not menu or pid_of(menu) != target.pid or _attr(menu, "AXRole") != "AXMenu"
+            or _attr(menu, "AXParent") is not None or in_system_menu(menu)
+            or "AXCancel" not in _LazyActions(menu)
+            or min(_clip(_point_size(control.ref), _point_size(menu))[2:]) <= 0):
+        return None
+
+    def labels(parent):
+        children = _seq(_attr(parent, "AXChildren"))
+        if not 1 <= len(children) <= 100:
+            return []
+        return [_str(_attr(child, "AXTitle") or _attr(child, "AXValue")) for child in children]
+
+    options = labels(menu)
+    if (options.count(expected) != 1 or not all(options)
+            or options != labels(_attr(item.ref, "AXParent"))):
+        return None
+    return menu
+
+
+@pooled
+def dismiss_selected_popup(control: Element, item: Element, pid: int) -> bool:
+    """Some apps update the selection but leave a native tracking menu open.
+
+    Never send a global escape. Dismiss only that same menu after the opener
+    reports the new value, and only through its own supported AX action.
+    """
+    expected = item.title or item.value
+    if (not expected or not popup_owns(control, item, pid)
+            or _clip_text(_str(_attr(control.ref, "AXValue"))) != expected):
+        return False
+    if (target := background.current()) and target.pid == pid:
+        tracking = _tracking_menu(target, (control, item))
+        if tracking is not None:
+            return perform_action(tracking, "AXCancel", tracking=(control, item)) == 0
+    menu = _attr(item.ref, "AXParent")
+    if (not menu or pid_of(menu) != pid or _attr(menu, "AXRole") != "AXMenu"
+            or in_system_menu(menu) or "AXCancel" not in _LazyActions(menu)):
+        return False
+    return perform_action(menu, "AXCancel") == 0
 
 
 def _in_view(el, role: str, kids: list, box, w: _Walk | None) -> list:
@@ -1652,8 +1882,59 @@ def secure(el) -> bool:
     return "AXSecureTextField" in (_str(v.get("AXRole")), _str(v.get("AXSubrole")))
 
 
+def _recover_empty_field(target, e, text, cancel):
+    """One alternate insertion, only after two live reads of the same blank control."""
+    if (e.role not in _SINGLE_LINE or e.value != "" or not e.enabled or not e.visible
+            or not text.strip() or len(text) > 2048 or not text.isprintable()):
+        return False
+    stop = cancel or threading.Event()
+
+    def current():
+        return (not stop.is_set() and background.current() is target and target.valid()
+                and target.owns(e.ref) and not secure(e.ref))
+
+    def empty():
+        if not current():
+            return False
+        v = _attrs(e.ref, ("AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXPlaceholderValue",
+                           "AXLabel", "AXEnabled", "AXEditable", "AXValue", "AXNumberOfCharacters",
+                           "AXSelectedTextRange", "AXSelectedText"))
+        caret = v.get("AXSelectedTextRange")
+        return (v.get("AXRole") == e.role and _str(v.get("AXSubrole")) == e.subrole
+                and v.get("AXEnabled") and v.get("AXEditable") is not False
+                and _clip_text(_label_words(v)) == e.title and v.get("AXValue") == ""
+                and v.get("AXNumberOfCharacters") in (0, None) and v.get("AXSelectedText") in ("", None)
+                and (caret is None or _text_range(caret) == (0, 0)))
+
+    def verified():
+        return current() and _attr(e.ref, "AXRole") == e.role and _attr(e.ref, "AXValue") == text
+
+    if not empty():
+        return verified()
+    # Give the original setter a chance to publish a delayed value. A partial
+    # value, a different field or a lost reader cancels the alternate path.
+    if wait.until_sync(lambda: _attr(e.ref, "AXValue") != "", .06, every=.02, stop=stop):
+        return verified()
+    err, writable = AS.AXUIElementIsAttributeSettable(e.ref, "AXSelectedText", None)
+    if not empty() or stop.is_set():
+        return verified()
+    if not err and writable:
+        # This targets the AX object directly. No focus change or key events.
+        set_attribute(e.ref, "AXSelectedText", text)
+    elif err in (0, AS.kAXErrorAttributeUnsupported, AS.kAXErrorNotImplemented):
+        # No selection setter. Use the existing per-key, process-scoped path
+        # only if the editor already has the exact field focused.
+        if not _same(target.focus(), e.ref):
+            return False
+        result = insert_text(target, text, keystrokes=True, cancel=stop, empty_field=e.ref)
+        return not result.startswith("Error") and verified()
+    else:
+        return False
+    return bool(wait.until_sync(verified, .45, every=.025, stop=stop))
+
+
 @pooled
-def set_el_value(e: Element, value: str) -> str:
+def set_el_value(e: Element, value: str, *, cancel=None) -> str:
     """Put text into a text field / area and read it back: AXValue first; a field that ignores it
     (many web and framework inputs) is focused and typed into — never a line break (a Return there
     could send or run it: type_text knows how to type one where the cursor is). Never a password
@@ -1666,6 +1947,32 @@ def set_el_value(e: Element, value: str) -> str:
     from neo2.core.decide import axkit
 
     value = value.replace("\r\n", "\n").replace("\r", "\n")
+    if target := background.current():
+        if cancel is not None and cancel.is_set():
+            return "Error: the edit was stopped."
+        # Focusing an inactive editor to retry could activate its app. Set only this field.
+        err = set_attribute(e.ref, "AXValue", value)
+        if err == 0 and axkit._reads(e.ref, value):
+            return f"Set {e.id} and verified its text."
+        from neo2.core.agent import performance
+
+        if err == _CANNOT_COMPLETE and value and value != e.value:
+            # The app may have applied the write before the AX reply timed out.
+            # Check the original field only. No second write or keyboard fallback.
+            def verified():
+                return (target.valid() and target.owns(e.ref) and not secure(e.ref)
+                        and _attr(e.ref, "AXValue") == value)
+
+            with performance.span("recovery"):
+                if wait.until_sync(verified, .35, every=.04, stop=cancel):
+                    performance.count("recovered")
+                    return f"Verified the delayed update to {e.id}."
+        elif err in (0, AS.kAXErrorFailure, AS.kAXErrorAttributeUnsupported, AS.kAXErrorNotImplemented):
+            with performance.span("recovery"):
+                if _recover_empty_field(target, e, value, cancel):
+                    performance.count("recovered")
+                    return f"Set {e.id} and verified its text."
+        return "Error: I couldn't verify the field in the background. I stopped without further input."
     if axkit._put(e.ref, value, ""):  # "": no chord for a line break — those are never typed here
         return f"Set {e.id} to “{value[:60]}”."
     now = _str(_attr(e.ref, AS.kAXValueAttribute))
@@ -1682,6 +1989,201 @@ def _norm_text(s: str) -> str:
     return " ".join(s.split())
 
 
+def _text_range(value):
+    if value is None:
+        return None
+    ok, span = AS.AXValueGetValue(value, AS.kAXValueCFRangeType, None)
+    return tuple(span) if ok and span else None
+
+
+def _utf16_span(original, start, old):
+    """Offsets from Python are code points. AX ranges count UTF-16 code units."""
+    return len(original[:start].encode("utf-16-le")) // 2, len(old.encode("utf-16-le")) // 2
+
+
+@pooled
+def replace_span(e, original, start, old, new):
+    """Edit one range, preserving the editor's formatting and every other character."""
+    target = background.current()
+    el = e.ref
+    if (not target or not old or not new or start < 0 or original[start:start + len(old)] != old
+            or e.role != "AXTextArea" or any(ord(c) < 32 for c in new)):
+        return "Error: I couldn't isolate the requested change."
+    span = _utf16_span(original, start, old)
+    expected = original[:start] + new + original[start + len(old):]
+
+    def intact(value):
+        return (target.valid() and target.owns(el) and not secure(el)
+                and _attr(el, "AXRole") == e.role and _attr(el, "AXValue") == value)
+
+    if not intact(original):
+        return "Error: the document changed before the edit."
+    for attribute in ("AXSelectedTextRange", "AXSelectedText"):
+        err, writable = AS.AXUIElementIsAttributeSettable(el, attribute, None)
+        if err or not writable:
+            return "Error: this editor doesn't support a verified range edit."
+    selection = AS.AXValueCreate(AS.kAXValueCFRangeType, span)
+    if (set_attribute(el, "AXSelectedTextRange", selection)
+            or _text_range(_attr(el, "AXSelectedTextRange")) != span
+            or _attr(el, "AXSelectedText") != old or not intact(original)):
+        return "Error: I couldn't verify the selected text. No text was replaced."
+    set_attribute(el, "AXSelectedText", new)
+    if not wait.until_sync(lambda: intact(expected), .4, every=.03):
+        return "Error: I couldn't verify the full edit. I stopped without repeating it."
+    return "Updated the requested text and verified the rest of the document is unchanged."
+
+
+@pooled
+def search_input(e, query, *, web=False, cancel=None):
+    """Live filters and autocompletes often need actual text events to update."""
+    from neo2.core.tools.computer import input as inp
+
+    target = background.current()
+    def cancelled():
+        return cancel is not None and cancel.is_set()
+
+    if (cancelled() or not target or not target.valid() or not target.owns(e.ref) or secure(e.ref)
+            or not query or (not web and _attr(e.ref, "AXSubrole") != "AXSearchField")
+            or (web and (e.value or e.role not in {"AXComboBox", "AXTextField", "AXSearchField"}
+                         or _attr(e.ref, "AXRole") != e.role or not query.strip()))
+            or any(ord(c) < 32 for c in query) or _str(_attr(e.ref, "AXValue")) != e.value):
+        return "Error: the search field changed."
+    # Don't activate an inactive application. Send keystrokes only to the
+    # exact search field we have just bound and verified.
+    if not _attr(_app_el(target.pid), "AXFrontmost"):
+        return set_el_value(e, query, cancel=cancel)
+    if not _same(target.focus(), e.ref):
+        if web and "AXPress" in e.actions:
+            # The action is delivered only to the exact live field. A placeholder
+            # or an internal text node may be on top of its center point.
+            if (not target.owns(e.ref) or _attr(e.ref, "AXValue") != e.value
+                    or cancelled() or perform_action(e.ref, "AXPress") != 0):
+                return "Error: I couldn't focus the search field."
+        else:
+            hit = target.check_point(*e.center)
+            if cancelled() or not _same(hit.el, e.ref):
+                return "Error: I couldn't verify the search field under the pointer."
+            inp.click(*e.center)
+    if not wait.until_sync(lambda: _same(target.focus(), e.ref), .22, every=.02):
+        return "Error: I couldn't focus the selected search field."
+    def ready():
+        return (not cancelled() and target.valid() and target.owns(e.ref) and not secure(e.ref)
+                and _attr(e.ref, "AXValue") == e.value and _same(target.focus(), e.ref))
+
+    if not ready():
+        return "Error: the search field changed."
+    if e.value:
+        inp.hotkey("cmd+a")
+        expected = _utf16_span(e.value, 0, e.value)
+        if not wait.until_sync(lambda: _text_range(_attr(e.ref, "AXSelectedTextRange")) == expected,
+                               .2, every=.02) or not ready():
+            return "Error: I couldn't verify the previous query was selected."
+    if cancelled():
+        return "Error: the search was stopped."
+    inp.type_text(query)
+    if not wait.until_sync(lambda: target.valid() and _attr(e.ref, "AXValue") == query, .45, every=.025):
+        return "Error: the search text could not be verified."
+    return "Verified the search text."
+
+
+@pooled
+def insert_text(target, text: str, *, protect_document=False, keystrokes=False, cancel=None, empty_field=None) -> str:
+    """Insert at the target app's selection. Never focus a window or replace a document."""
+    from neo2.core.decide import axkit
+    from neo2.core.tools.computer import input as inp
+
+    target.require()
+    el = target.focus()
+    if empty_field is not None and (not keystrokes or not _same(el, empty_field)):
+        return "Error: the selected field changed."
+    if el is None or _attr(el, "AXRole") not in _EDITABLE:
+        if keystrokes:
+            return "Error: focus an editable field before requesting individual keystrokes."
+        # An inactive Mac editor may expose no keyboard focus. Only a single
+        # unambiguous document area can stand in for the caret.
+        areas = [e for e in visible_controls(target.ref, 0.35)
+                 if e.role == "AXTextArea" and e.enabled and target.owns(e.ref)]
+        if len(areas) != 1:
+            return "Error: choose a text field in that window first."
+        el = areas[0].ref
+    if not target.owns(el) or secure(el):
+        return "Error: I couldn't verify a non-password field in that window."
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if not text or axkit._CONTROL.search(text.replace("\n", "")):
+        return "Error: I need plain text for this field."
+    v = _attrs(el, ("AXValue", "AXSelectedTextRange", "AXRole"))
+    before = v.get("AXValue")
+    if empty_field is not None and (before != "" or v.get("AXRole") not in _SINGLE_LINE):
+        return "Error: the selected field is no longer empty."
+    if not isinstance(before, str):
+        return "Error: the editor doesn't expose its text for verification."
+    if not keystrokes and v.get("AXRole") in _SINGLE_LINE:
+        text = " ".join(text.splitlines())
+    selection = _text_range(v.get("AXSelectedTextRange"))
+    if selection is None and before:
+        return "Error: I can't locate the caret in this background editor."
+    left = right = 0
+    if selection is not None:
+        location, length = selection
+        if location < 0 or length < 0:
+            return "Error: this editor has no usable selection."
+        left, right = 2 * location, 2 * (location + length)
+    raw = before.encode("utf-16-le")
+    if right > len(raw):
+        return "Error: the selection changed."
+    if protect_document and before and v.get("AXRole") == "AXTextArea" and not left and right == len(raw):
+        return "Error: I won't replace the entire document using simulated typing."
+    expected = (raw[:left] + text.encode("utf-16-le") + raw[right:]).decode("utf-16-le")
+    if expected == before:
+        return "The selected text already matches."
+    if keystrokes:
+        _indicate(el, "type")
+    else:
+        err, writable = AS.AXUIElementIsAttributeSettable(el, "AXSelectedText", None)
+    check = _attrs(el, ("AXValue", "AXSelectedTextRange"))
+    if check.get("AXValue") != before or selection != _text_range(check.get("AXSelectedTextRange")):
+        return "Error: the editor changed before I could type."
+    if keystrokes:
+        first = True
+
+        def focused():
+            # _focused follows the pinned app for a background task and the system
+            # focus otherwise. Recheck the original control before each key pair.
+            nonlocal first
+            if (empty_field is not None and background.current() is not target) or not _same(_focused(), el):
+                return False
+            attrs = _attrs(el, ("AXRole", "AXSubrole", "AXWindow", "AXEnabled"))
+            if empty_field is not None:
+                # The field may publish keys asynchronously. Only an empty
+                # start and a prefix of this exact request are acceptable.
+                seen = _attr(el, "AXValue")
+                if not isinstance(seen, str) or (first and seen) or not text.startswith(seen):
+                    return False
+                first = False
+            return (_same(attrs.get("AXWindow"), target.ref) and attrs.get("AXRole") in _EDITABLE
+                    and attrs["AXRole"] == v.get("AXRole") and attrs.get("AXSubrole") != "AXSecureTextField"
+                    and attrs.get("AXEnabled") in (None, True))
+
+        try:
+            inp.type_keystrokes(text, pid=target.pid, focused=focused, cancel=cancel or threading.Event())
+        except (OffLimits, ValueError) as exc:
+            return f"Error: {exc}"
+        if not target.valid() or not focused():
+            return "Error: the field changed. Check the text before trying again."
+    elif not err and writable and selection is not None:
+        set_attribute(el, "AXSelectedText", text)
+    elif not before:
+        set_attribute(el, "AXValue", text)
+    elif _same(el, target.focus()) and not axkit._CONTROL.search(text) and "\t" not in text:
+        _indicate(el, "type")
+        inp.type_text(text)
+    else:
+        return "Error: the app doesn't support safe background insertion here."
+    if not wait.until_sync(lambda: _attr(el, "AXValue") == expected, 0.45, every=0.025, stop=cancel):
+        return "Error: I couldn't verify the exact text. I stopped without retrying."
+    return f"Typed {len(text)} characters in {target.app} and verified the result."
+
+
 def set_value(eid: str, value: str) -> str:
     e = get(eid)
     if not e:
@@ -1689,13 +2191,28 @@ def set_value(eid: str, value: str) -> str:
     return set_el_value(e, value)
 
 
+def typing_role() -> tuple[str, str]:
+    """Reuse the focus read before typing to position the cursor without an extra AX call."""
+    if not cursor.enabled():
+        return focused_role()
+    return _read_role(indicate=True)
+
+
 def focused_role() -> tuple[str, str]:
     """(role, subrole) of whatever has the keyboard focus, or ("", "")."""
+    return _read_role(indicate=False)
+
+
+def _read_role(*, indicate: bool) -> tuple[str, str]:
     el = _focused()
     if el is None:
         return "", ""
-    v = _attrs(el, ("AXRole", "AXSubrole"))
-    return _str(v.get("AXRole")), _str(v.get("AXSubrole"))
+    fields = ("AXRole", "AXSubrole")
+    v = _attrs(el, fields + ("AXPosition", "AXSize", "AXSelectedTextRange") if indicate else fields)
+    role, sub = _str(v.get("AXRole")), _str(v.get("AXSubrole"))
+    if indicate and role in _EDITABLE and sub != "AXSecureTextField":
+        _indicate(el, "type", v)
+    return role, sub
 
 
 def focused_is_secure() -> bool:
@@ -1723,6 +2240,10 @@ def focused_editable() -> bool:
 @pooled
 def focused_window(app: str | None = None):
     """(app name, AX window element) of the frontmost (or named) app's focused window."""
+    if target := background.current():
+        if app and target.app.casefold() != app.casefold():
+            return app, None
+        return target.app, target.ref if target.valid() else None
     if app:
         pid, name = pid_for_app(app), app
     else:
@@ -1895,6 +2416,28 @@ def press_element(e: Element) -> str:
     return "Pressed" if err == 0 else f"Error: AX action failed ({err})"
 
 
+@pooled
+def focused_empty_field():
+    """Return a verifiably empty, ordinary single-line field. An unreadable value is unknown."""
+    if not effects.on():
+        return None
+    el = _focused()
+    if el is None:
+        return None
+    attrs = _attrs(el, ("AXRole", "AXSubrole", "AXNumberOfCharacters"))
+    if _str(attrs.get("AXRole")) != "AXTextField" or _str(attrs.get("AXSubrole")) == "AXSecureTextField":
+        return None
+    return el if attrs.get("AXNumberOfCharacters") == 0 else None
+
+
+@pooled
+def field_has_text(el) -> bool:
+    """Check the same field, even if focus moved. No text or selection needs to leave the app."""
+    count = _attr(el, "AXNumberOfCharacters")
+    return isinstance(count, int) and count > 0
+
+
+@pooled
 def focused_element_text() -> str:
     el = _focused()
     if el is None:
@@ -1938,7 +2481,9 @@ def is_terminal(el) -> bool:
 
 def _element_at(x: float, y: float):
     try:
-        err, el = AS.AXUIElementCopyElementAtPosition(_system_wide(), float(x), float(y), None)
+        target = background.current()
+        root = _app_el(target.pid) if target else _system_wide()
+        err, el = AS.AXUIElementCopyElementAtPosition(root, float(x), float(y), None)
     except Exception:  # noqa: BLE001
         return None
     if err or el is None:
@@ -1971,6 +2516,8 @@ def _label_of(el, v: dict[str, Any] | None = None, w: _Walk | None = None) -> st
 def label_at(x: float, y: float) -> str:
     """The label of whatever is under a screen point — and its parent's, for text inside a button."""
     el = _element_at(x, y)
+    if (target := background.current()) and not target.owns(el):
+        return ""
     return "" if el is None else _label_of(el)
 
 
@@ -2170,6 +2717,8 @@ def hit(x: float, y: float) -> Hit:
     a window that a sheet or an app-modal dialog blocks says so (``sheet``), even where the app
     shows Accessibility nothing (a board drawn by the app itself)."""
     el = _element_at(x, y)
+    if (target := background.current()) and not target.owns(el):
+        return Hit()
     if el is None:  # an app that shows nothing to Accessibility there (a game drawn with Metal)
         name, pid = window_owner_at(x, y) or ("", 0)  # (can't say: unnamed, and the gates fail closed)
         if not pid:
@@ -2192,7 +2741,8 @@ def hit(x: float, y: float) -> Hit:
         regular=app is not None and int(app.activationPolicy()) == 0,
         el=el,
     )
-    win = v.get("AXWindow")
+    # Custom drawing surfaces often return the window itself, which has no parent AXWindow.
+    win = el if h.role == "AXWindow" else v.get("AXWindow")
     h.window = win
     if win is not None and not w.over():
         wv = _read(win, ("AXRole", "AXChildren"), w) or {}
@@ -2235,6 +2785,8 @@ class Scene:
 def scene(pid: int, front: tuple[str, int] | None = None) -> Scene:
     """The scene now. ``front``: the front app when the caller already knows it (one question
     fewer)."""
+    if target := background.current():
+        front = (target.app, target.pid)
     if front is None:
         from neo2.core.tools.computer.focus import front_app
 
@@ -2268,6 +2820,50 @@ def scene(pid: int, front: tuple[str, int] | None = None) -> Scene:
     return s
 
 
+_hit_testing = False
+
+
+def prepare_hit_testing() -> None:
+    """Initialize AppKit on the core's main thread before asking it which window gets clicks."""
+    global _hit_testing
+    if _hit_testing or not effects.on() or threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        from AppKit import NSApplication
+
+        NSApplication.sharedApplication()
+        _hit_testing = True
+    except Exception:  # noqa: BLE001 — keep the conservative window-list check
+        pass
+
+
+@pooled
+def click_window_at(x: float, y: float) -> int | None:
+    """Mouse-down target, skipping transparent pixels and windows which ignore mouse events.
+
+    None means this host has no AppKit hit testing. Zero means AppKit found no target.
+    Quartz and AppKit use opposite y axes relative to the same primary display.
+    """
+    if not _hit_testing:
+        return None
+    try:
+        import Quartz as Q
+        from AppKit import NSWindow
+
+        height = Q.CGDisplayBounds(Q.CGMainDisplayID()).size.height
+        at = NSWindow.windowNumberAtPoint_belowWindowWithWindowNumber_
+        number = int(at((x, height - y), 0))
+        # Both private panels ignore events. Never skip the app's actual
+        # overlay or any other window, especially its approvals.
+        for _ in range(2):
+            if not number or number not in (cursor.overlay_id(), cursor.annotation_id()):
+                break
+            number = int(at((x, height - y), number))
+        return number
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def window_owner_at(x: float, y: float) -> tuple[str, int] | None:
     """(name, pid) of the app owning the frontmost on-screen window under a screen point, from
     the window server — which knows every window, accessible or not. ("", 0): no window there;
@@ -2282,14 +2878,17 @@ def window_owner_at(x: float, y: float) -> tuple[str, int] | None:
         return None
     if wins is None:
         return None
+    target = click_window_at(x, y)
     for w in wins:  # front to back
+        if target is not None and (not target or w.get("kCGWindowNumber") != target):
+            continue
         b = w.get("kCGWindowBounds") or {}
         wx, wy, ww, wh = (float(b.get(k, 0) or 0) for k in ("X", "Y", "Width", "Height"))
         if ww <= 0 or wh <= 0 or float(w.get("kCGWindowAlpha", 1) or 0) <= 0:
             continue
         if wx <= x < wx + ww and wy <= y < wy + wh:
             return str(w.get("kCGWindowOwnerName", "") or ""), int(w.get("kCGWindowOwnerPID", 0) or 0)
-    return "", 0
+    return None if target is not None else ("", 0)
 
 
 @dataclass(frozen=True)

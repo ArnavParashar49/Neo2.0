@@ -157,24 +157,111 @@ def test_brain_chains_are_todays(monkeypatch, tmp_path):
 # ---- (b) settings from the .env files and the environment -------------------------------------
 
 # Every field Settings had at the capture (a41960b): a field added later is not compared.
-TODAY_FIELDS = (
-    "anthropic_api_key batch_actions brain browser_headless browser_view camera camera_follow_s "
-    "cerebras_api_key cerebras_daily_budget cerebras_model cerebras_prices cerebras_vision_model "
-    "claude_model cloud_eyes cloud_memory confirm_destructive context_capture context_copy_fallback "
-    "data_dir decide_kind_routing decide_modes embeddings extra_secret_paths fast_brain fast_paths "
-    "gemini_api_key gemini_api_keys gemini_fallback_models gemini_lite_model gemini_live_model "
-    "gemini_model ground_port groq_api_key groq_model groq_vision_model home_location include_username "
-    "instructions laya_device learn learn_teacher listen_timeout_s live_command_lane live_voice "
-    "local_grounder local_model max_seconds max_steps max_tool_result_chars memory_enabled "
-    "memory_extract memory_journal memory_live_inject memory_path memory_recall_k "
-    "memory_retention_days mic_escalate models_path notes_dir offline_brain persona play_default "
-    "play_site playbooks prefetch_look prefetch_look_s prewarm_resolver protected_apps reflex "
-    "reflex_confidence_floor reflex_encoder reflex_tool_floor replay_flows resolver resolver_laya_p "
-    "resolver_promoted sck_capture sck_stream screen_effort shortcuts shortcuts_names_in_prompt "
-    "shot_format song_id song_listen_s stt_model stuck_breaker summaries tts_model tts_voice ui_host "
-    "vision_cloud_ok vision_detector vision_download_ok vision_words voice wake_gate wake_gate_s "
-    "wake_gate_speech_ms wake_word wellbeing_checkins workflow_suggestions ws_host ws_port"
-).split()
+TODAY_FIELDS = [
+    "anthropic_api_key",
+    "batch_actions",
+    "brain",
+    "browser_headless",
+    "browser_view",
+    "camera",
+    "camera_follow_s",
+    "cerebras_api_key",
+    "cerebras_daily_budget",
+    "cerebras_model",
+    "cerebras_prices",
+    "cerebras_vision_model",
+    "claude_model",
+    "cloud_eyes",
+    "cloud_memory",
+    "confirm_destructive",
+    "context_capture",
+    "context_copy_fallback",
+    "data_dir",
+    "decide_kind_routing",
+    "decide_modes",
+    "embeddings",
+    "extra_secret_paths",
+    "fast_brain",
+    "fast_paths",
+    "gemini_api_key",
+    "gemini_api_keys",
+    "gemini_fallback_models",
+    "gemini_lite_model",
+    "gemini_live_model",
+    "gemini_model",
+    "ground_port",
+    "groq_api_key",
+    "groq_model",
+    "groq_vision_model",
+    "home_location",
+    "include_username",
+    "instructions",
+    "laya_device",
+    "learn",
+    "learn_teacher",
+    "listen_timeout_s",
+    "live_command_lane",
+    "live_voice",
+    "local_grounder",
+    "local_model",
+    "max_seconds",
+    "max_steps",
+    "max_tool_result_chars",
+    "memory_enabled",
+    "memory_extract",
+    "memory_journal",
+    "memory_live_inject",
+    "memory_path",
+    "memory_recall_k",
+    "memory_retention_days",
+    "mic_escalate",
+    "models_path",
+    "notes_dir",
+    "offline_brain",
+    "persona",
+    "play_default",
+    "play_site",
+    "playbooks",
+    "prefetch_look",
+    "prefetch_look_s",
+    "prewarm_resolver",
+    "protected_apps",
+    "reflex",
+    "reflex_confidence_floor",
+    "reflex_encoder",
+    "reflex_tool_floor",
+    "replay_flows",
+    "resolver",
+    "resolver_laya_p",
+    "resolver_promoted",
+    "sck_capture",
+    "sck_stream",
+    "screen_effort",
+    "shortcuts",
+    "shortcuts_names_in_prompt",
+    "shot_format",
+    "song_id",
+    "song_listen_s",
+    "stt_model",
+    "stuck_breaker",
+    "summaries",
+    "tts_model",
+    "tts_voice",
+    "ui_host",
+    "vision_cloud_ok",
+    "vision_detector",
+    "vision_download_ok",
+    "vision_words",
+    "voice",
+    "wake_gate",
+    "wake_gate_s",
+    "wake_gate_speech_ms",
+    "wake_word",
+    "wellbeing_checkins",
+    "workflow_suggestions",
+    "ws_host",
+    "ws_port",
+]
 
 # (a ~/.neo/.env stand-in, a checkout .env, the environment)
 SETTINGS_CASES: dict[str, tuple[str | None, str | None, dict[str, str]]] = {

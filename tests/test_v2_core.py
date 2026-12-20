@@ -112,6 +112,9 @@ def test_loop_runs_tools_then_answers():
 def test_loop_halts_on_confirm(tmp_path, monkeypatch):
     from neo2.core import config
 
+    # The test deliberately leaves a question unanswered. Give it its own
+    # gate so it cannot block the following test's speech commands.
+    monkeypatch.setattr(confirm, "_default_gate", confirm.Gate(app=True))
     monkeypatch.setattr(config, "_settings", None)
     monkeypatch.setenv("NEO_DATA_DIR", str(tmp_path))
     r = _reg()

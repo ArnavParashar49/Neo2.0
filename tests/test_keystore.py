@@ -9,6 +9,7 @@ import json
 import os
 import stat
 import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -153,8 +154,14 @@ def test_the_real_files_are_never_touched_while_effects_are_off(monkeypatch):
         for spelt in (Path.home() / ".neo" / name, Path("~/.neo") / name, Path.home() / ".NEO" / name):
             assert keystore.is_real(spelt) and keystore.refused(spelt)
             store, saved = FileKeyStore(spelt), SavedConfig(spelt)
-            for call in (store.list, store.state, lambda: store.put("anthropic", KEY), lambda: store.remove("x_y"),
-                         saved.read, lambda: saved.update({"brain": "claude"})):  # fmt: skip
+            for call in (
+                store.list,
+                store.state,
+                partial(store.put, "anthropic", KEY),
+                partial(store.remove, "x_y"),
+                saved.read,
+                partial(saved.update, {"brain": "claude"}),
+            ):
                 with pytest.raises(RuntimeError, match="effects are off"):
                     call()
     # …and the settings never read them either.

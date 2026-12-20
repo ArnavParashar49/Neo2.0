@@ -118,7 +118,7 @@ def command(line: str) -> str:
         cmd = json.loads(line).get("cmd", "")
     except (ValueError, AttributeError):
         return ""
-    return cmd if cmd in ("deactivate", "quit") else ""
+    return cmd if cmd in ("deactivate", "cursor_page", "foreground_fixture", "quit") else ""
 
 
 # ---- the app ---------------------------------------------------------------------------------
@@ -133,6 +133,7 @@ class _Ctx:
     tick: Any = None  # the app's tick (a plain function; the timer calls the controller)
     win: Any = None  # the main window (the sheet opens on it)
     sheet: Any = None  # the open "Start a new round?" alert, while it is open
+    page: Any = None  # optional in-memory WebKit test
     round: int = 1
     round_label: Any = None
 
@@ -592,6 +593,7 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
         NSWindow,
         NSWindowDidBecomeKeyNotification,
         NSWindowWillCloseNotification,
+        NSWorkspace,
     )
     from Foundation import (
         NSBundle,
@@ -618,6 +620,7 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
 
     k = classes()
     app = NSApplication.sharedApplication()
+    previous = NSWorkspace.sharedWorkspace().frontmostApplication()
     app.setActivationPolicy_(0)  # a regular app: a menu bar, a Dock icon, activatable (like Chess)
     screens = list(NSScreen.screens())
     _ctx.primary_h = float(screens[0].frame().size.height)
@@ -727,6 +730,14 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
     except Exception:  # noqa: BLE001 - only the colour
         pass
     tiny = add(cv, box("tiny", "", tuple(c / 255 for c in L.TINY_RGB), True), 410, 309, L.TINY_PT, L.TINY_PT)
+    # Some capture paths return the display's native RGB values instead of sRGB.
+    tiny_rgb = L.TINY_RGB
+    try:
+        color = NSColor.colorWithSRGBRed_green_blue_alpha_(*tiny.box_rgb, 1.0)
+        native = color.colorUsingColorSpace_(screens[0].colorSpace())
+        tiny_rgb = tuple(round(c * 255) for c in native.getRed_green_blue_alpha_(None, None, None, None)[:3])
+    except Exception:  # noqa: BLE001 — the detector also checks sRGB
+        pass
     _ctx.round_label = add(cv, NSTextField.labelWithString_("Round 1"), 440, 306, 200, 18)
     add(cv, NSTextField.labelWithString_(f"Test window {args.tag} - it closes by itself."), 20, 350, 680, 18)
 
@@ -819,6 +830,7 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
                 },
                 tilt_quad=tilt_quad(),
                 cell=L.CELL,
+                tiny_rgb=tiny_rgb,
                 board_n=L.BOARD_N,
                 piece=list(board.piece),
                 round=_ctx.round,
@@ -843,6 +855,8 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
             "round": _ctx.round,
             "sheet": _ctx.sheet is not None,
         }
+        if _ctx.page is not None:
+            state["page"] = str(_ctx.page.title() or "")
         if state != last_state:
             last_state.clear()
             last_state.update(state)
@@ -856,7 +870,33 @@ def _run(args: argparse.Namespace) -> int:  # pragma: no cover - needs a real wi
         cmd = command(line)
         if cmd == "deactivate":
             log.write("deactivating")
-            app.deactivate()
+            # On recent macOS, deactivate() alone can leave this app frontmost
+            # with no key window. Return focus to the previous app, keeping
+            # this window visible so its first click really is a background click.
+            if previous is not None and previous.processIdentifier() != os.getpid() and app.isActive():
+                previous.activateWithOptions_(0)
+                AppHelper.callLater(0.15, win.orderFrontRegardless)
+            else:
+                app.deactivate()
+        elif cmd == "foreground_fixture":
+            field.setStringValue_("My work")
+            win.makeKeyAndOrderFront_(None)
+            win.makeFirstResponder_(field)
+            app.activateIgnoringOtherApps_(True)
+        elif cmd == "cursor_page" and _ctx.page is None:
+            # One local button over the board. Only the DOM click can change its title.
+            import objc
+
+            objc.loadBundle("WebKit", {}, bundle_path="/System/Library/Frameworks/WebKit.framework", scan_classes=False)
+            config = objc.lookUpClass("WKWebViewConfiguration").alloc().init()
+            config.setWebsiteDataStore_(objc.lookUpClass("WKWebsiteDataStore").nonPersistentDataStore())
+            web = objc.lookUpClass("WKWebView").alloc().initWithFrame_configuration_(board.frame(), config)
+            _ctx.page = web
+            cv.addSubview_(web)
+            web.loadHTMLString_baseURL_("""<!doctype html><title>Ready</title>
+                <style>body{margin:0;display:grid;height:100vh;place-items:center}
+                button{font:16px system-ui;padding:8px 20px}</style>
+                <button onclick="document.title=this.textContent='Clicked'">Test click</button>""", None)
         elif cmd == "quit":
             log.write("quit", reason="asked")
             app.terminate_(None)

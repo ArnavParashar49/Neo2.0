@@ -325,7 +325,7 @@ class Picture:
     window: tuple[float, float, float, float] | None = None  # the window's frame on screen (points)
 
 
-def _picture(pid: int) -> Picture | None:
+def _picture(pid: int, *, window_id: int = 0) -> Picture | None:
     """A picture of the app's front window, with a shot id so a seeing model can click by its pixels:
     the window's own pixels, as the screenshot tool pictures that window (screen.window_shot) —
     nothing of any other app's, even where another window is in front of part of it. A click at such
@@ -333,17 +333,25 @@ def _picture(pid: int) -> Picture | None:
     Screen Recording (never asked for from here), when the window isn't the app's any more, or when
     the picture can't be mapped to the screen (the window server can't say where the window is or
     what is in front of it)."""
-    from neo2.core.tools.computer import focus, pointer, screen
+    from neo2.core.tools.computer import focus, screen
 
     if not screen.can_capture():
         return None
-    wid = focus.front_window_id(pid)
+    wid = window_id or focus.front_window_id(pid)
     if not wid:
         return None
     cap = screen.window_shot(wid)
+    return _mapped_picture(cap, pid, window_id)
+
+
+def _mapped_picture(cap, pid, window_id):
+    """Use identical pointer and occlusion checks for fresh and streaming captures."""
+    from neo2.core.tools.computer import pointer
+
     if not cap.clickable or not cap.w or not cap.h or (cap.pid and cap.pid != pid):
         return None  # nothing to click by (or another app's window now): nothing sent
-    shot = pointer.remember(cap.x0, cap.y0, cap.ppp, cap.w, cap.h, covered=cap.covered)
+    shot = pointer.remember(cap.x0, cap.y0, cap.ppp, cap.w, cap.h, covered=cap.covered,
+                            **({"window_id": window_id} if window_id else {}))
     frame = (cap.x0, cap.y0, cap.w * cap.ppp, cap.h * cap.ppp)
     return Picture(cap.part, shot.id, (cap.w, cap.h), covered=bool(cap.covered), window=frame)
 

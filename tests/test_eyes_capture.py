@@ -1069,3 +1069,24 @@ def _bench_sck() -> None:  # pragma: no cover
 if __name__ == "__main__":  # pragma: no cover
     os.environ.setdefault("NEO_NO_EFFECTS", "1")
     bench()
+
+
+def test_capture_overlay_requires_system_app_display_bounds_and_click_through(monkeypatch):
+    import AppKit
+
+    from neo2.core.tools.computer import ax
+
+    path = "/System/Library/CoreServices/screencaptureui.app"
+    app = SimpleNamespace(bundleURL=lambda: SimpleNamespace(path=lambda: path))
+    apps = SimpleNamespace(runningApplicationWithProcessIdentifier_=lambda pid: app)
+    monkeypatch.setattr(AppKit, "NSRunningApplication", apps)
+    monkeypatch.setattr(screen, "displays", lambda: [screen.Display(1, 0, 0, 1512, 982)])
+    bounds = dict(X=10, Y=10, Width=400, Height=300)
+    w = {"kCGWindowLayer": 24, "kCGWindowOwnerPID": 123}
+    whole = (0, 0, 1512, 982)
+    monkeypatch.setattr(ax, "click_window_at", lambda x, y: 91)
+    assert screen._capture_overlay(w, whole, 91, bounds)
+    assert not screen._capture_overlay(w, (0, 0, 500, 60), 91, bounds)
+    assert not screen._capture_overlay(w, whole, 92, bounds)
+    path = "/Applications/Screenshot.app"
+    assert not screen._capture_overlay(w, whole, 91, bounds)

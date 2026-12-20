@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>NEO · Whiteboard</title>
+<style>
+* { box-sizing:border-box }
+body {
+  margin:0; height:100dvh; display:grid; grid-template-rows:64px minmax(0,1fr) auto;
+  color:#202729; background:#f5f6f6; font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  user-select:none; --edge:#dde1e1; --teal:#076756;
+}
+header, footer, .cluster, button { display:flex; align-items:center; gap:6px }
+header { padding:0 22px; background:white; border-bottom:1px solid var(--edge); gap:12px }
+header .logo { height:31px; width:31px }
+h1 { font-size:16px; font-weight:610; letter-spacing:-.4px; margin:0 auto 0 0 }
+#status { font-size:13px; color:var(--teal) }
+button {
+  color:inherit; background:none; border:none; border-radius:9px; cursor:pointer; font:inherit;
+  font-weight:500; height:36px; min-width:36px; justify-content:center; padding:0;
+}
+button:hover:enabled { background:#edf0ef }
+button:disabled { opacity:.27; cursor:default }
+button:focus-visible, canvas:focus-visible { outline:3px solid #2984da; outline-offset:1px }
+button[aria-pressed="true"],button[aria-pressed="true"]:hover { background:#d6f4e9; color:var(--teal) }
+svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+#export { padding:0 14px; gap:8px; background:#182724; color:white; font-size:13px }
+#export:hover { background:#285148 }
+#export svg { width:17px }
+.exports { position:relative }
+.panel { background:white; padding:6px; border:1px solid var(--edge); border-radius:16px;
+  box-shadow:0 2px 4px #13292606,0 6px 16px #13292609 }
+#formats { position:absolute; top:43px; right:0; z-index:1; width:168px }
+#formats button { justify-content:start; padding:0 12px; width:100% }
+main { overflow:auto; display:flex; padding:16px; overscroll-behavior:contain }
+#board { position:relative; flex:none; margin:auto; box-shadow:0 0 0 1px #dfe3e3,0 4px 12px #12232108;
+  background-color:white; background-image:radial-gradient(#d8dcdc 0.85px,transparent 1px);
+  background-position:center; border-radius:5px }
+canvas { position:absolute; inset:0; width:100%; height:100%; touch-action:none }
+#ink { cursor:crosshair }
+#overlay { pointer-events:none }
+footer { justify-content:center; padding:0 16px 16px; position:relative; gap:12px; flex-wrap:wrap }
+.divider { width:1px; height:24px; background:var(--edge); margin:0 4px }
+#palette { gap:3px }
+#palette button { min-width:30px; border-radius:50%; height:30px; padding:4px; background:none }
+#palette button:before { content:""; display:block; border-radius:50%; height:22px; width:22px; background:var(--swatch) }
+#palette button[aria-pressed="true"]:before { outline:2px solid var(--swatch); outline-offset:2px }
+#palette button:hover:before { transform:scale(1.09) }
+#weight:before { content:""; border-radius:4px; width:20px; height:var(--weight,4px); background:currentColor }
+.zoom { position:absolute; right:22px; font-size:13px; gap:0; font-variant-numeric:tabular-nums }
+.zoom svg { width:16px }
+#fit { min-width:62px }
+@media(max-width:830px) { .zoom { position:static } }
+@media(max-width:530px) {
+  header { padding:0 8px; gap:6px }
+  header .logo { width:24px }
+  h1 { font-size:14px }
+  #status { position:absolute; top:64px }
+  footer { padding:0 4px 8px; gap:5px }
+  .cluster { gap:1px }
+  .divider { margin:0 1px }
+  #palette { gap:0 }
+  #tools button { min-width:30px }
+}
+@media(max-width:350px) {
+  #tools { padding:3px }
+  #tools button { min-width:27px }
+  #palette button:before { width:18px; height:18px }
+}
+</style>
+</head>
+<body>
+<header>
+  <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+    <rect width="32" height="32" rx="10" fill="#123e36" stroke="none"/>
+    <path d="M7 22 10 10C11 5 19 27 21 22L25 9" stroke="#aff5d8" stroke-width="3.5"/>
+  </svg>
+  <h1>Whiteboard</h1>
+  <span id="status" role="status"></span>
+  <div class="cluster">
+    <button id="undo" title="Undo (⌘ Z)" aria-label="Undo" disabled>
+      <svg viewBox="0 0 24 24"><path d="m9 5-6 6 6 6M3 11h10q7 0 7 7v1"/></svg>
+    </button>
+    <button id="redo" title="Redo (⇧ ⌘ Z)" aria-label="Redo" disabled>
+      <svg viewBox="0 0 24 24"><path d="m15 5 6 6-6 6m6-6H11q-7 0-7 7v1"/></svg>
+    </button>
+  </div>
+  <div class="exports">
+    <button id="export" aria-expanded="false" aria-controls="formats">
+      <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>Export
+    </button>
+    <div id="formats" class="panel" hidden>
+      <button id="png">PNG image</button>
+      <button id="svg">SVG drawing</button>
+    </div>
+  </div>
+</header>
+<main>
+  <div id="board">
+    <canvas id="ink" width="2400" height="1600" tabindex="0" aria-label="Drawing canvas" aria-describedby="keys"></canvas>
+    <canvas id="overlay" width="2400" height="1600" aria-hidden="true"></canvas>
+  </div>
+  <span id="keys" hidden>P for pen, E to erase, V to select. Tab to the canvas and use Tab to cycle shapes.
+    Use arrows to move, Shift for larger steps, Delete to remove and Escape to deselect.</span>
+</main>
+<footer>
+  <div id="tools" class="cluster panel" role="group" aria-label="Drawing tools">
+    <button data-tool="select" title="Select and move (V)" aria-label="Select">
+      <svg viewBox="0 0 24 24"><path d="m5 3 15 10-7 1-4 7z"/></svg>
+    </button>
+    <button data-tool="pen" title="Pen (P)" aria-label="Pen">
+      <svg viewBox="0 0 24 24"><path d="M4 15 16 3q1-1 2 0l3 3q1 1 0 2L9 20l-6 1zM14 5l5 5M4 15l5 5"/></svg>
+    </button>
+    <button data-tool="eraser" title="Erase stroke (E)" aria-label="Eraser">
+      <svg viewBox="0 0 24 24"><path d="M7 20 3 16q-1-1 0-2L14 3q1-1 2 0l5 5q1 1 0 2L11 20H7zM7 10l7 7m-3 3h10"/></svg>
+    </button>
+    <span class="divider"></span>
+    <div id="palette" class="cluster" role="group" aria-label="Ink color"></div>
+    <span class="divider"></span>
+    <button id="weight"></button>
+  </div>
+  <div class="zoom cluster panel" role="group" aria-label="Zoom">
+    <button id="out" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M4 12h16"/></svg></button>
+    <button id="fit" title="Fit to window (0)" aria-label="Fit to window"></button>
+    <button id="in" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></svg></button>
+  </div>
+</footer>
+<script>
+(() => {
+  'use strict';
+  const get = id => document.getElementById(id);
+  const canvas = get('ink'), ctx = canvas.getContext('2d'), overlay = get('overlay').getContext('2d');
+  const W = 1200, H = 800, font = 'Arial, sans-serif';
+  for (const c of [ctx, overlay]) {
+    c.scale(2, 2);
+    c.lineJoin = c.lineCap = 'round';
+    c.textBaseline = 'middle';
+  }
+
+  // Strip unsupported properties and validate a complete batch before changing the board.
+  const number = (n, min = -5000, max = 5000) => {
+    if (!Number.isFinite(n) || n < min || n > max) throw new RangeError('Invalid drawing coordinate or size');
+    return n;
+  };
+  function color(s) {
+    if (typeof s !== 'string' || !/^#[a-f\d]{6}$/i.test(s)) throw new TypeError('Expected #rrggbb');
+    return s;
+  }
+  function readScene(scene) {
+    if (scene.width !== W || scene.height !== H || !Array.isArray(scene.strokes) || scene.strokes.length > 4096)
+      throw new TypeError('Expected a 1200 × 800 drawing');
+    let remaining = 100000;
+    return scene.strokes.map(s => {
+      const ink = color(s.color);
+      if (typeof s.text === 'string') {
+        if (s.text.length > 2048 || !['left','center','right'].includes(s.align ?? 'center'))
+          throw new TypeError('Invalid label');
+        return {text:s.text, color:ink, x:number(s.x), y:number(s.y),
+                size:number(s.size,1,300), align:s.align ?? 'center'};
+      }
+      if (!Array.isArray(s.points) || !s.points.length || (remaining -= s.points.length) < 0)
+        throw new RangeError('Invalid point count');
+      return {points:s.points.map(p => [number(p[0]),number(p[1])]), color:ink,
+              width:number(s.width,.1,200), closed:s.closed === true, fill:s.fill == null ? null : color(s.fill)};
+    });
+  }
+
+  // The same path data drives painting, hit testing and editable vector export.
+  function path(s) {
+    const points = s.points;
+    // Chromium can discard zero-length segments, even with a round cap.
+    if (points.length === 1) return 'M' + points[0] + 'l0.01 0';
+    return 'M' + points.join(' ') + (s.closed ? 'Z' : '');
+  }
+  function paint(c, s) {
+    if ('text' in s) {
+      c.font = s.size + 'px ' + font;
+      c.textAlign = s.align;
+      c.fillStyle = s.color;
+      c.fillText(s.text, s.x, s.y);
+    } else {
+      const p = new Path2D(path(s));
+      if (s.fill) { c.fillStyle = s.fill; c.fill(p); }
+      c.strokeStyle = s.color;
+      c.lineWidth = s.width;
+      c.stroke(p);
+    }
+  }
+  function bounds(s) {
+    if ('text' in s) {
+      ctx.font = s.size + 'px ' + font;
+      const w = ctx.measureText(s.text).width, x = s.x - w * {left:0,center:.5,right:1}[s.align];
+      return [x,s.y-s.size/2,x+w,s.y+s.size/2];
+    }
+    let l=Infinity, t=Infinity, r=-Infinity, b=-Infinity;
+    for (const [x,y] of s.points) {
+      l = Math.min(l,x); t = Math.min(t,y); r = Math.max(r,x); b = Math.max(b,y);
+    }
+    const pad = s.width/2;
+    return [l-pad,t-pad,r+pad,b+pad];
+  }
+
+  let marks = [], revision = 0, selected = -1, tool, penColor, weight, gesture = null;
+  const past = [], future = [];
+  function refresh() {
+    overlay.clearRect(0,0,W,H);
+    canvas.setAttribute('aria-label', selected < 0 ? 'Drawing canvas' :
+      'Drawing canvas, selected mark ' + (selected+1) + ' of ' + marks.length);
+    if (selected < 0) return;
+    const [l,t,r,b] = bounds(marks[selected]);
+    overlay.strokeStyle = '#00836a';
+    overlay.lineWidth = 1.5;
+    overlay.strokeRect(l-5,t-5,r-l+10,b-t+10);
+  }
+  function render() {
+    ctx.clearRect(0,0,W,H);
+    for (const mark of marks) paint(ctx, mark);
+    refresh();
+  }
+  function update(next, selection = -1) {
+    marks = next;
+    selected = selection;
+    revision++;
+    get('undo').disabled = !past.length;
+    get('redo').disabled = !future.length;
+    render();
+  }
+  function commit(next, selection) {
+    past.push(marks);
+    if (past.length > 80) past.shift();
+    future.length = 0;
+    update(next, selection);
+  }
+  function restore(from, to) {
+    if (!from.length || gesture || finish) return;
+    to.push(marks);
+    update(from.pop());
+  }
+  get('undo').onclick = () => restore(past, future);
+  get('redo').onclick = () => restore(future, past);
+
+  // Count actually painted pixels. The dotted background and selection are separate.
+  const readback = document.createElement('canvas');
+  readback.width = W; readback.height = H;
+  const pixels = readback.getContext('2d', {willReadFrequently:true});
+  pixels.lineJoin = pixels.lineCap = 'round';
+  pixels.textBaseline = 'middle';
+  function hasInk(batch) {
+    pixels.clearRect(0,0,W,H);
+    for (const mark of batch) paint(pixels,mark);
+    const data = pixels.getImageData(0,0,W,H).data;
+    for (let i=3; i<data.length; i+=4) if (data[i]) return true;
+    return false;
+  }
+  let report;
+  function measure() {
+    if (revision !== report?.revision) {
+      pixels.clearRect(0,0,W,H);
+      pixels.drawImage(canvas,0,0,W,H);
+      const data = pixels.getImageData(0,0,W,H).data;
+      let ink=0, l=W, t=H, r=0, b=0;
+      for (let i=3; i<data.length; i+=4) {
+        if (!data[i]) continue;
+        ink++;
+        const x = (i>>2)%W, y = Math.floor((i>>2)/W);
+        l = Math.min(l,x); t = Math.min(t,y); r = Math.max(r,x+1); b = Math.max(b,y+1);
+      }
+      report = {revision, count:marks.length, ink, bounds:ink ? [l,t,r,b] : null};
+    }
+    return structuredClone(report);
+  }
+  function snapshot() {
+    return {...measure(),scene:{width:W,height:H,strokes:structuredClone(marks)}};
+  }
+
+  // Interpolate between vertices so even a two-point line grows smoothly.
+  function trace(s, from, to) {
+    const points = s.points;
+    if (!points || to <= from) return;
+    const segments = points.length - (s.closed ? 0 : 1);
+    if (!segments) return paint(overlay, s);
+    const at = t => {
+      const i = Math.floor(t);
+      const a = points[i % points.length], b = points[(i+1) % points.length];
+      return [a[0]+(b[0]-a[0])*(t-i), a[1]+(b[1]-a[1])*(t-i)];
+    };
+    overlay.strokeStyle = s.color;
+    overlay.lineWidth = s.width;
+    overlay.beginPath();
+    overlay.moveTo(...at(from*segments));
+    for (let i=Math.floor(from*segments)+1; i<to*segments; i++) overlay.lineTo(...points[i]);
+    overlay.lineTo(...at(to*segments));
+    overlay.stroke();
+  }
+
+  // Preview a batch on the overlay and commit it atomically, including in background tabs.
+  let finish = null;
+  async function apply(scene) {
+    if (gesture || finish) throw new Error('Whiteboard busy');
+    const batch = readScene(scene);
+    if (!batch.length) return measure();
+    if (!hasInk(batch)) throw new RangeError('No visible marks in the drawing');
+    selected = -1;
+    refresh();
+    if (!document.hidden && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      get('status').textContent = 'NEO is drawing…';
+      await new Promise(resolve => {
+        const start = performance.now();
+        const costs = batch.map(s => Math.min(150, s.points?.length || 4) + 4);
+        const total = costs.reduce((a,b) => a+b);
+        const duration = Math.min(1200, 300 + total * 1.6);
+        let frame, done = 0, consumed = 0, partial = 0;
+        finish = () => {
+          clearTimeout(timer);
+          cancelAnimationFrame(frame);
+          finish = null;
+          resolve();
+        };
+        const timer = setTimeout(finish, 1450);
+        function step(now) {
+          const target = total * (now - start) / duration;
+          if (target >= total || document.hidden) return finish();
+          while (done < batch.length && consumed + costs[done] <= target) {
+            paint(overlay, batch[done]);
+            consumed += costs[done++];
+            partial = 0;
+          }
+          const next = Math.max(0,Math.min(1,(target-consumed)/costs[done]));
+          trace(batch[done],partial,next);
+          partial = next;
+          frame = requestAnimationFrame(step);
+        }
+        frame = requestAnimationFrame(step);
+      });
+      get('status').textContent = '';
+    }
+    commit(marks.concat(batch));
+    return measure();
+  }
+  document.addEventListener('visibilitychange', () => { if (document.hidden) finish?.(); });
+
+  const stage = document.querySelector('main');
+  let zoom = 1, scale;
+  function layout(next = zoom) {
+    zoom = Math.max(.5, Math.min(4, next));
+    scale = zoom * Math.max(.1, Math.min((stage.clientWidth-34)/W, (stage.clientHeight-34)/H));
+    Object.assign(get('board').style, {width:W*scale+'px', height:H*scale+'px', backgroundSize:20*scale+'px '+20*scale+'px'});
+    stage.scrollLeft = (stage.scrollWidth-stage.clientWidth)/2;
+    stage.scrollTop = (stage.scrollHeight-stage.clientHeight)/2;
+    get('fit').textContent = Math.round(zoom*100) + '%';
+    get('out').disabled = zoom === .5;
+    get('in').disabled = zoom === 4;
+  }
+  new ResizeObserver(() => layout()).observe(stage);
+  get('in').onclick = () => layout(zoom*1.25);
+  get('out').onclick = () => layout(zoom/1.25);
+  get('fit').onclick = () => layout(1);
+
+  function setTool(value) {
+    tool = value;
+    if (!finish) { selected = -1; refresh(); }
+    canvas.style.cursor = {pen:'crosshair',select:'default',eraser:'cell'}[tool];
+    for (const b of document.querySelectorAll('[data-tool]'))
+      b.setAttribute('aria-pressed', b.dataset.tool === tool);
+  }
+  for (const b of document.querySelectorAll('[data-tool]')) b.onclick = () => setTool(b.dataset.tool);
+  const palette = {Graphite:'#202729',Blue:'#2563dc',Green:'#00886a',Orange:'#ec732a',Rose:'#d83861',Violet:'#894ccc'};
+  for (const [name, hex] of Object.entries(palette)) {
+    const b = document.createElement('button');
+    b.style.setProperty('--swatch',hex);
+    b.title = name;
+    b.setAttribute('aria-label', name);
+    b.onclick = () => {
+      penColor = hex;
+      for (const other of get('palette').children) other.setAttribute('aria-pressed', other === b);
+      setTool('pen');
+    };
+    get('palette').append(b);
+  }
+  get('weight').onclick = () => {
+    weight = weight === 4 ? 8 : weight === 8 ? 2 : 4;
+    get('weight').style.setProperty('--weight',weight+'px');
+    get('weight').title = 'Pen width ' + weight + ' px · click to change';
+    get('weight').setAttribute('aria-label',get('weight').title);
+    setTool('pen');
+  };
+  get('palette').firstChild.click();
+  get('weight').click();
+
+  function hit([x,y]) {
+    const pad = Math.min(24, 5/scale);
+    return marks.findLastIndex(s => {
+      const [l,t,r,b] = bounds(s);
+      if (x<l-pad || x>r+pad || y<t-pad || y>b+pad) return false;
+      if ('text' in s) return true;
+      const p = new Path2D(path(s));
+      ctx.lineWidth = s.width + pad*2;
+      return ctx.isPointInStroke(p,x*2,y*2) || (s.fill && ctx.isPointInPath(p,x*2,y*2));
+    });
+  }
+  function shift(s,dx,dy) {
+    const [l,t,r,b] = bounds(s);
+    dx = Math.max(1-r,Math.min(W-1-l,dx));
+    dy = Math.max(1-b,Math.min(H-1-t,dy));
+    return 'text' in s ? {...s,x:s.x+dx,y:s.y+dy}
+                       : {...s,points:s.points.map(([x,y]) => [x+dx,y+dy])};
+  }
+  function replaceSelected(s) {
+    const next = marks.slice();
+    next[selected] = s;
+    commit(next,selected);
+  }
+  function position(e) {
+    const rect = canvas.getBoundingClientRect();
+    const coord = (n, limit) => Math.max(0,Math.min(limit,Math.round(n*10)/10));
+    return [coord((e.clientX-rect.left)*W/rect.width,W), coord((e.clientY-rect.top)*H/rect.height,H)];
+  }
+  canvas.onpointerdown = e => {
+    if (finish || gesture || e.button !== 0) return;
+    canvas.focus({preventScroll:true});
+    const start = position(e);
+    selected = tool === 'select' ? hit(start) : -1;
+    refresh();
+    if (tool === 'select' && selected < 0) return;
+    canvas.setPointerCapture(e.pointerId);
+    gesture = {id:e.pointerId, start, mode:tool, erased:new Set(),
+      mark:{points:[start], width:weight, color:penColor, closed:false, fill:null}};
+    if (tool === 'pen') paint(overlay,gesture.mark);
+    else canvas.onpointermove(e);
+  };
+  canvas.onpointermove = e => {
+    const g = gesture;
+    if (g?.id !== e.pointerId) return;
+    const [x,y] = position(e);
+    if (g.mode === 'pen') {
+      const last = g.mark.points.at(-1);
+      if (last[0] === x && last[1] === y) return;
+      g.mark.points.push([x,y]);
+      paint(overlay,{...g.mark,points:[last,[x,y]]});
+    } else if (g.mode === 'eraser') {
+      const i = hit([x,y]);
+      if (i < 0 || g.erased.has(i)) return;
+      g.erased.add(i);
+      overlay.globalAlpha = .7;
+      paint(overlay,{...marks[i],color:'#ffffff',fill:marks[i].fill ? '#ffffff' : null});
+      overlay.globalAlpha = 1;
+    } else if (selected >= 0) {
+      g.moved = shift(marks[selected],x-g.start[0],y-g.start[1]);
+      overlay.clearRect(0,0,W,H);
+      paint(overlay,g.moved);
+    }
+  };
+  canvas.onpointerup = e => {
+    if (gesture?.id !== e.pointerId) return;
+    canvas.onpointermove(e);
+    const g = gesture;
+    gesture = null;
+    if (g.mode === 'pen') commit(marks.concat(g.mark));
+    else if (g.erased.size) commit(marks.filter((_,i) => !g.erased.has(i)));
+    else if (g.moved && selected >= 0 && position(e).some((n,i) => n !== g.start[i])) replaceSelected(g.moved);
+    else refresh();
+  };
+  canvas.onlostpointercapture = e => {
+    if (gesture?.id === e.pointerId) { gesture = null; refresh(); }
+  };
+
+  // Export only the committed ink. Let the XML serializer escape all labels.
+  const pending = new Map();
+  function save(blob, ext) {
+    if (!blob) { get('status').textContent = 'Could not create the image.'; return; }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Whiteboard.' + ext;
+    pending.set(a.href,ext);
+    a.click();
+    setTimeout(() => {
+      pending.delete(a.href);
+      URL.revokeObjectURL(a.href);
+    }, 30000);
+  }
+  // The host can claim a generated URL once. No page can supply a filesystem path.
+  function claimExport(url) {
+    const format = pending.get(url);
+    pending.delete(url);
+    return format;
+  }
+  function exportSVG() {
+    function element(tag, attrs) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+      for (const [k,v] of Object.entries(attrs)) node.setAttribute(k,v);
+      return node;
+    }
+    const svg = element('svg',{width:W,height:H,viewBox:'0 0 '+W+' '+H});
+    for (const s of marks) {
+      if ('text' in s) {
+        const label = element('text',{x:s.x, y:s.y, fill:s.color, 'font-family':font,
+          'font-size':s.size, 'dominant-baseline':'central',
+          'text-anchor':{left:'start',center:'middle',right:'end'}[s.align]});
+        label.textContent = s.text;
+        svg.append(label);
+      } else {
+        svg.append(element('path',{d:path(s),fill:s.fill || 'none', stroke:s.color,
+          'stroke-width':s.width,'stroke-linecap':'round','stroke-linejoin':'round'}));
+      }
+    }
+    save(new Blob([new XMLSerializer().serializeToString(svg)], {type:'image/svg+xml'}),'svg');
+  }
+  function showFormats(open) {
+    get('formats').hidden = !open;
+    get('export').setAttribute('aria-expanded',open);
+  }
+  get('export').onclick = () => showFormats(get('formats').hidden);
+  for (const ext of ['png','svg']) get(ext).onclick = event => {
+    if (!event.isTrusted || !navigator.userActivation.isActive || finish || gesture) return;
+    showFormats(false);
+    if (ext === 'svg') exportSVG();
+    else canvas.toBlob(blob => save(blob,ext));
+  };
+  document.addEventListener('pointerdown', e => { if (!e.target.closest('.exports')) showFormats(false); });
+  document.addEventListener('keydown', e => {
+    if (e.altKey || gesture) return;
+    const key = e.key.toLowerCase();
+    if (key === 'escape') {
+      if (!get('formats').hidden) { showFormats(false); get('export').focus(); }
+      else if (finish) finish();
+      else {
+        selected = -1;
+        refresh();
+        if (tool === 'select' && e.target === canvas) document.querySelector('[data-tool="select"]').focus();
+      }
+      return;
+    }
+    if (e.metaKey || e.ctrlKey) {
+      if (key === 'z') { e.preventDefault(); get(e.shiftKey ? 'redo' : 'undo').click(); }
+      return;
+    }
+    if (finish) return;
+    if (['p','v','e'].includes(key)) {
+      setTool({p:'pen',v:'select',e:'eraser'}[key]);
+      canvas.focus();
+    }
+    if (key === '0') layout(1);
+    if (e.target !== canvas || tool !== 'select') return;
+    if (key === 'tab') {
+      const i = selected < 0 && e.shiftKey ? marks.length-1 : selected + (e.shiftKey ? -1 : 1);
+      if (i < 0 || i >= marks.length) { selected = -1; refresh(); return; }
+      e.preventDefault();
+      selected = i;
+      refresh();
+    }
+    if (selected < 0) return;
+    if (key === 'backspace' || key === 'delete') {
+      e.preventDefault();
+      commit(marks.filter((_,i) => i !== selected));
+    } else if (['arrowup','arrowdown','arrowleft','arrowright'].includes(key)) {
+      e.preventDefault();
+      const d = e.shiftKey ? 10 : 1;
+      replaceSelected(shift(marks[selected],d*((key==='arrowright')-(key==='arrowleft')),
+        d*((key==='arrowdown')-(key==='arrowup'))));
+    }
+  });
+
+  layout();
+  window.neoBoard = Object.freeze({ready:true,apply,snapshot,claimExport});
+})();
+</script>
+</body>
+</html>

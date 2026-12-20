@@ -20,7 +20,7 @@ export interface BrainsSummary {
 export interface SetupNeeded { shell: boolean; opened: boolean; command: string }
 
 export type KeySource = "env" | "saved" | "checkout_env" | "dotenv" | "none";
-export interface KeyEntry { set: boolean; source: KeySource | string; last4: string | null; extra?: number; saved?: string | null; also?: string[] }
+export interface KeyEntry { set: boolean; source: KeySource | string; last4: string | null; extra?: number; saved_extra?: number; saved?: string | null; also?: string[] }
 
 export interface CatalogTemplate {
   id: string; label: string; base_url: string; env: string | null; key_url: string; key_hint: string;
@@ -54,7 +54,7 @@ export interface BrainsDetail {
   summary?: BrainsSummary;
 }
 
-export interface ModelEntry { id: string; label: string; sees: boolean; tools: boolean; context: number | null; tier?: string; price?: unknown; note?: string }
+export interface ModelEntry { id: string; label: string; sees: boolean; tools: boolean; eyes_only?: boolean; context: number | null; tier?: string; price?: unknown; note?: string }
 export interface ModelsResult {
   id?: string; provider: string; ok: boolean; models: ModelEntry[]; defaults: Record<string, string>;
   error?: string | null; message?: string;

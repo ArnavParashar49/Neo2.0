@@ -193,6 +193,19 @@ def _confined(name: str, handler: Callable, r: controls._Run) -> Callable:
         app = str(a.get("app") or "")
         if app and app != test_name:
             return f"Error: only the test window's app ({test_name}) is available in the self-test, not {app!r}."
+        if name in {"click", "drag", "scroll"}:
+            from neo2.core.selftest.mac import contains
+            from neo2.core.tools.computer import pointer
+
+            # Check the same coordinate conversions as the action before
+            # posting any input. The event watcher still checks delivery.
+            for end in (("1", "2") if name == "drag" else ("",)):
+                try:
+                    target = await pointer.aim(a, c, name, end)
+                except pointer.Refused:
+                    return "Error: invalid target. Look at the test window again."
+                if target is not None and not contains(r.bounds, *target.point, 1.0):
+                    return "Error: outside the test window. Use menu_command for menu items."
         if name == "screenshot":
             region = _in_window(a, r.bounds)
             if region is None:
@@ -271,7 +284,8 @@ def _settings_for(arm: Arm) -> Iterator[dict]:
             object.__setattr__(s, name, v)
 
 
-def _check(req: Request, arm: Arm, results: list[dict]) -> Callable:
+def _check(req: Request, arm: Arm, results: list[dict], *, step_limit: float = RUN_S,
+           progress: Callable[[str], None] | None = None) -> Callable:
     async def check(r: controls._Run) -> controls.Check:
         from neo2.core.agent import confirm
         from neo2.core.agent.loop import run_agent
@@ -292,8 +306,8 @@ def _check(req: Request, arm: Arm, results: list[dict]) -> Callable:
             t0 = time.monotonic()
             try:
                 res = await run_agent(
-                    words, provider=chain, system=build(""), tools=reg.specs(), reg=reg, strict=True, effort=arm.thinking(),  # type: ignore[arg-type]
-                    max_seconds=RUN_S, ctx=ToolContext(user_text=words, taint=[], origin="user"), verify=True,  # (untainted)
+                    words, provider=chain, system=build("", screen_tools=AGENT_TOOLS), tools=reg.specs(), reg=reg, strict=True, effort=arm.thinking(),  # type: ignore[arg-type]
+                    max_seconds=step_limit, ctx=ToolContext(user_text=words, taint=[], origin="user"), verify=True,  # (untainted)
                 )  # fmt: skip
                 stopped, steps = res.stopped, len(res.steps)
             except Exception as e:  # noqa: BLE001 - a broken run is a failed run, not a broken test
@@ -314,6 +328,8 @@ def _check(req: Request, arm: Arm, results: list[dict]) -> Callable:
             "errors": [x["error"] for x in chain.calls if x["error"]],
         }  # fmt: skip
         results.append(row)
+        if progress:
+            progress(f"{arm.name} {req.key} success={ok} time={secs:.2f}s calls={len(chain.calls)} actions={steps}")
         c.sent = words
         c.said = f"{row['model_calls']} model calls in {row['model_s']} s, {steps} tool calls, {secs:.1f} s in all ({stopped})"
         return c.ok("done") if ok else c.fail("the goal didn't happen in the test window")
@@ -402,13 +418,14 @@ def plan(arms: list[Arm], runs: int) -> list[tuple[Request, Arm]]:
     return out
 
 
-async def run(*, arms: list[Arm] | None = None, runs: int = 1, mac: Any = None, notify: Callable[[str], Any] | None = None) -> Result:
+async def run(*, arms: list[Arm] | None = None, runs: int = 1, mac: Any = None, notify: Callable[[str], Any] | None = None,
+              step_limit: float = RUN_S, progress: Callable[[str], None] | None = None, start_at: int = 0) -> Result:
     """The requests, ``runs`` times per arm (in :func:`plan`'s order), in one test window session."""
     arms = arms or [Arm("as built")]
     results: list[dict] = []
-    checks = [_check(req, arm, results) for req, arm in plan(arms, runs)]
+    checks = [_check(req, arm, results, step_limit=step_limit, progress=progress) for req, arm in plan(arms, runs)[start_at:]]
     report = await controls.run(
-        mac=mac, notify=notify, checks=tuple(checks), check_s=RUN_S + 10, budget_s=max(60.0, len(checks) * (RUN_S + 10)),
+        mac=mac, notify=notify, checks=tuple(checks), check_s=step_limit + 10, budget_s=max(60.0, len(checks) * (step_limit + 10)),
     )  # fmt: skip
     return Result(report, results)
 

@@ -79,11 +79,14 @@ def ensure_model() -> Path:
 
 
 class WakeSpotter:
-    def __init__(self, rate: int = 16000) -> None:
+    def __init__(self, rate: int = 16000, *, offline: bool = False) -> None:
         import vosk
 
         vosk.SetLogLevel(-1)
-        self._model = vosk.Model(str(ensure_model()))
+        model = settings().models_dir / _MODEL if offline else ensure_model()
+        if offline and not _complete(model):
+            raise FileNotFoundError("The local wake model is missing. Start NEO with voice enabled first.")
+        self._model = vosk.Model(str(model))
         grammar = json.dumps(_GREETINGS + ["neo", "neil"] + _DECOYS + ["stop", "cancel", "[unk]"])
         self._rec = vosk.KaldiRecognizer(self._model, rate, grammar)
         self._streak = 0

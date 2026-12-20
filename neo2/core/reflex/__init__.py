@@ -134,6 +134,16 @@ def _with_reply(d: Decision, text: str) -> Decision:
     return d
 
 
+_startup_models: threading.Thread | None = None
+
+
+def wait_for_warmup() -> None:
+    """For background model loaders that also import transformers lazily."""
+    thread = _startup_models
+    if thread is not None and thread is not threading.current_thread():
+        thread.join()
+
+
 def warmup(reflex: Reflex | None = None) -> None:
     """Load Laya, then the memory embedder, in ONE background thread.
 
@@ -160,7 +170,10 @@ def warmup(reflex: Reflex | None = None) -> None:
             except Exception as e:  # noqa: BLE001
                 log.warning(f"[memory] embedder warmup failed: {str(e)[:80]}")
 
-    threading.Thread(target=_load, daemon=True).start()
+    global _startup_models
+    thread = threading.Thread(target=_load, daemon=True)
+    thread.start()
+    _startup_models = thread
 
 
 __all__ = ["Reflex", "Decision", "Intent", "warmup", "get_laya", "laya_lock", "is_bare_stop"]

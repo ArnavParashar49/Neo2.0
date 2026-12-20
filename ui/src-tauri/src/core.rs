@@ -308,20 +308,23 @@ fn runtime_dir() -> PathBuf {
     home().join("Library").join("Application Support").join("NEO")
 }
 
-/// Where the core runs from. A release build uses only the installed runtime — no environment
-/// variable or file can point NEO.app (and the permissions macOS gave it) at other code. A dev
-/// build (`tauri dev`) may use $NEO_HOME or the checkout it was built from.
+/// A release always runs the installed runtime. The bundled debug preview always
+/// runs its own checkout, even when the regular NEO.app is installed. An unbundled
+/// developer session (tauri dev) can still select a checkout with NEO_HOME.
 fn core_dir() -> PathBuf {
-    if cfg!(debug_assertions) {
+    if !cfg!(debug_assertions) {
+        return runtime_dir();
+    }
+    if bundle_path().is_none() {
         if let Ok(p) = std::env::var("NEO_HOME") {
             return PathBuf::from(p);
         }
-        if !runtime_dir().join(".venv").join("bin").join("python").exists() {
-            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-            return dir.canonicalize().unwrap_or(dir);
+        if runtime_dir().join(".venv").join("bin").join("python").exists() {
+            return runtime_dir();
         }
     }
-    runtime_dir()
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    dir.canonicalize().unwrap_or(dir)
 }
 
 /// A runtime installed before 2.1 (NEO's package was the top-level `neo`, and its `neo2` had no
@@ -755,7 +758,7 @@ fn bundle_path() -> Option<PathBuf> {
 }
 
 pub fn launch_at_login() -> bool {
-    agent_plist().exists()
+    !cfg!(debug_assertions) && agent_plist().exists()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -800,7 +803,8 @@ pub fn set_launch_at_login(on: bool) -> std::io::Result<()> {
 /// Every bundled launch: on the first run, open at login by default; afterwards keep the login
 /// item pointing at *this* copy of NEO.app (it may have been moved or rebuilt), if it's on.
 pub fn sync_launch_at_login() {
-    if bundle_path().is_none() {
+    // A debug preview must never replace the installed app's login item.
+    if cfg!(debug_assertions) || bundle_path().is_none() {
         return;
     }
     let marker = home().join(".neo").join("app-login-decided");

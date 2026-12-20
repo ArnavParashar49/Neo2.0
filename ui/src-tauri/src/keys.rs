@@ -147,9 +147,30 @@ fn closed(app: &AppHandle, id: u64) {
 }
 
 fn front(w: &WebviewWindow) {
+    if crate::native::reveal_keys(w) {
+        return;
+    }
     let _ = w.unminimize();
     let _ = w.show();
     let _ = w.set_focus();
+}
+
+/// Use the same activation path after the first paint and on later menu clicks.
+#[tauri::command]
+pub fn show_keys(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    let url = window.url().ok();
+    if !may_get_ticket(window.label(), ours(&app), url.as_ref(), cfg!(debug_assertions)) {
+        return Err("forbidden".into());
+    }
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(w) = handle.get_webview_window(LABEL) {
+            let current = w.url().ok();
+            if may_get_ticket(w.label(), ours(&handle), current.as_ref(), cfg!(debug_assertions)) {
+                front(&w);
+            }
+        }
+    }).map_err(|_| "not_ready".to_string())
 }
 
 /// "Brains & Keys…": bring the window up, creating it if it isn't open. On the main thread.
@@ -236,7 +257,8 @@ fn open_once(app: &AppHandle, again: bool) {
         let h = handle.clone();
         let _ = handle.run_on_main_thread(move || {
             if let Some(w) = h.get_webview_window(LABEL) {
-                if ours(&h) && !w.is_visible().unwrap_or(true) {
+                let current = h.state::<Keys>().0.lock().ok().and_then(|s| s.open.as_ref().map(|o| o.id));
+                if current == Some(id) && !w.is_visible().unwrap_or(true) {
                     front(&w);
                 }
             }

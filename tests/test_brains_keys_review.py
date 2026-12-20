@@ -29,7 +29,7 @@ import pytest
 from neo2.core import brainref, brains, config, health, keyshape, keystore, logredact
 from neo2.core import providers as prov
 from neo2.core.brainref import CustomProvider
-from neo2.core.providers import catalog, keycheck, spend
+from neo2.core.providers import catalog, keycheck
 from neo2.core.providers.base import KeyRefused, Message, ToolSpec, Turn, Unavailable
 
 ANTHROPIC = "sk-ant-TEST-0000-abcdefghijklmnop-x9Qa"
@@ -110,6 +110,59 @@ def _real_check(monkeypatch):
     return _REAL_CHECK
 
 
+@pytest.mark.parametrize("status", ["timeout", "unreachable", "not_found", "error"])
+def test_failed_verification_preserves_active_key_and_saved_file(files, monkeypatch, status):
+    home, _ = files
+    assert run(cmd="key_save", provider="anthropic", key=ANTHROPIC)[1]["ok"]
+    before = (home / "api_keys.json").read_bytes()
+
+    async def failed(*args):
+        return keycheck.KeyCheck(False, status, None, "Could not check the key.")
+
+    monkeypatch.setattr(keycheck, "check", failed)
+    replacement = "sk-ant-TEST-new-000000000000"
+    _, result = run(cmd="key_save", provider="anthropic", key=replacement)
+    assert not result["ok"] and result["error"] == status and replacement not in json.dumps(result)
+    assert (home / "api_keys.json").read_bytes() == before
+    assert config.settings().anthropic_api_key == ANTHROPIC
+
+
+def test_rotation_keys_are_checked_preserved_or_explicitly_cleared(files, monkeypatch):
+    _, checked = files
+    first, more, new = (f"AIzaTEST-{i}-abcdefghijklm" for i in range(3))
+    assert run(cmd="key_save", provider="gemini", key=first, extra=[more, more, first])[1]["ok"]
+    assert checked == [("gemini", first), ("gemini", more)]
+    assert run(cmd="key_save", provider="gemini", key=new)[1]["ok"]
+    assert config.Settings().gemini_keys == [new, more]
+    assert brains.detail()["keys"]["gemini"]["saved_extra"] == 1
+    with monkeypatch.context() as env:
+        env.setenv("GEMINI_API_KEY", first)
+        assert brains.detail()["keys"]["gemini"]["saved_extra"] == 1
+    assert run(cmd="key_save", provider="gemini", key=first, extra=[])[1]["ok"]
+    assert config.Settings().gemini_keys == [first]
+
+
+def test_extra_key_failure_or_timeout_does_not_save_the_batch(files, monkeypatch):
+    home, _ = files
+    first, bad = "AIzaTEST-primary-000000000", "AIzaTEST-rejected-00000000"
+
+    async def check(_pid, key):
+        return keycheck.KeyCheck(key == first, "ok" if key == first else "bad_key", None, "Checked")
+
+    monkeypatch.setattr(keycheck, "check", check)
+    _, result = run(cmd="key_save", provider="gemini", key=first, extra=[bad])
+    assert not result["ok"] and "Extra key 1" in result["message"] and bad not in json.dumps(result)
+
+    async def delayed(*args):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(keycheck, "check", delayed)
+    monkeypatch.setattr(keycheck, "TIMEOUT_S", .02)
+    _, result = run(cmd="key_save", provider="gemini", key=first, extra=[bad])
+    assert not result["ok"] and result["error"] == "timeout"
+    assert not (home / "api_keys.json").exists()
+
+
 # ---- an endpoint's `env`: only its template's own variable, at its template's own host ----------------
 
 
@@ -180,6 +233,73 @@ def _saved_deepseek(home):
         {"id": "custom:deepseek", "label": "DeepSeek", "template": "other", "base_url": "https://api.deepseek.com",
          "model": "deepseek-chat"}]})  # fmt: skip
     keystore.FileKeyStore(home / "api_keys.json").put("custom:deepseek", ENDPOINT_KEY)
+
+
+@pytest.mark.parametrize("failed_write", ["api_keys.json", "brains.json"])
+@pytest.mark.parametrize("remove", [True, False])
+def test_partial_endpoint_edits_do_not_mix_keys_and_hosts(files, monkeypatch, failed_write, remove):
+    home, _ = files
+    _saved_deepseek(home)
+    before = {p: p.read_bytes() for p in home.glob("*.json")}
+    old = config.settings().custom_providers[0]
+    save = keystore.atomic_write
+    observed = []
+
+    def interrupted(path, data):
+        if path.name == failed_write:
+            if failed_write == "brains.json":
+                # A simultaneous reload between the writes must never see a mismatched credential.
+                observed.append(config.Settings().custom_keys)
+            raise OSError("test write failure")
+        save(path, data)
+
+    monkeypatch.setattr(keystore, "atomic_write", interrupted)
+    if remove:
+        _, result = run(cmd="custom_remove", provider=old.id)
+    else:
+        moved = {**old.model_dump(), "base_url": "https://changed.example/v1"}
+        _, result = run(cmd="custom_save", endpoint=moved, key="sk-TEST-replacement-00000000")
+    assert not result["ok"] and result["error"] == "store_failed"
+    assert observed == ([{}] if failed_write == "brains.json" else [])
+    assert {p: p.read_bytes() for p in home.glob("*.json")} == before
+    assert config.Settings().custom_keys == {old.id: ENDPOINT_KEY}
+    assert config.settings().custom_providers == [old]
+
+
+def test_switch_roles_before_disabling_endpoint_capabilities(files):
+    ep = {"label": "Studio", "base_url": "https://studio.example/v1", "model": "m", "vision": True}
+    _, d = run(cmd="custom_save", endpoint=ep, key=ENDPOINT_KEY)
+    cid = d["provider"]
+    assert run(cmd="brains_set", brain=cid, eyes_brain=cid + "@image")[1]["ok"]
+    for capability in ("tools", "vision"):
+        _, result = run(cmd="custom_save", endpoint={**ep, "id": cid, capability: False})
+        assert not result["ok"] and result["error"] == "in_use"
+    assert run(cmd="key_save", provider="anthropic", key=ANTHROPIC)[1]["ok"]
+    assert run(cmd="brains_set", brain="claude", eyes_brain="claude")[1]["ok"]
+    assert run(cmd="custom_save", endpoint={**ep, "id": cid, "tools": False, "vision": False})[1]["ok"]
+    assert config.Settings().brain == "claude" and prov.brain("agent").names[0] == "claude"
+
+
+def test_template_does_not_send_provider_keys_to_other_origins(files):
+    _, checked = files
+    for url in ("https://other.example/v1", "https://api.x.ai:8443/v1"):
+        ep = {"label": "Test", "template": "xai", "base_url": url, "model": "m"}
+        _, result = run(cmd="key_test", provider="custom", endpoint=ep, key="xai-TEST-0000000000000000")
+        assert result["status"] == "wrong_provider"
+    assert checked == []
+
+
+def test_a_saved_endpoint_key_is_bound_to_its_origin_even_across_restarts(files, monkeypatch):
+    ep = {"label": "Studio", "base_url": "https://studio.example/v1", "model": "m"}
+    _, d = run(cmd="custom_save", endpoint=ep, key=ENDPOINT_KEY)
+    assert d["ok"] and config.Settings().custom_keys == {d["provider"]: ENDPOINT_KEY}
+    for url, allowed in (("https://studio.example:443/v2", True), ("https://studio.example:8000/v1", False),
+                         ("https://other.example/v1", False)):
+        override = {**ep, "id": d["provider"], "base_url": url}
+        monkeypatch.setenv("NEO_CUSTOM_PROVIDERS", json.dumps([override]))
+        s = config.Settings()
+        assert bool(s.custom_keys) == allowed
+        assert brains.detail(s)["keys"][d["provider"]]["set"] == allowed
 
 
 def test_a_saved_endpoints_key_never_goes_to_another_host(files, monkeypatch):
@@ -388,6 +508,17 @@ def test_relearning_a_model_rebuilds_its_brain(files, monkeypatch):
     assert run(cmd="models_list", id="m", provider="openrouter")[1]["ok"] is True
     new = prov.make("openrouter@qwen/qwen3-vl-235b")
     assert new is not old and new.supports_vision is True
+
+
+def test_light_role_keeps_capabilities_and_cost_after_restart(files, monkeypatch):
+    _openrouter_list(monkeypatch)
+    assert run(cmd="key_save", provider="openrouter", key=OPENROUTER)[1]["ok"]
+    assert run(cmd="models_list", provider="openrouter")[1]["ok"]
+    ref = "openrouter@qwen/qwen3-vl-235b"
+    assert run(cmd="brains_set", light_brain=ref)[1]["ok"]
+    _restart(monkeypatch)
+    assert config.settings().light_brain == ref
+    assert catalog.describe(ref).sees and catalog.learned_prices("openrouter")["qwen/qwen3-vl-235b"] == (0.2, 0.8)
 
 
 def test_no_cap_is_saved_for_a_key_the_environment_shadows_nor_for_an_endpoint_without_prices(files, monkeypatch):

@@ -56,7 +56,7 @@ The fox can show activity even if NotchHub cannot find the chat interface. Check
 
 ## Install on macOS
 
-Use **macOS 13 or newer on Apple silicon**, Python 3.12, Node.js 24, Rust and Xcode Command Line Tools. This is a source installation. The script builds and starts `/Applications/NEO.app`, replacing an existing copy, and installs its runtime under `~/Library/Application Support/NEO`.
+Use **macOS 13 or newer on Apple silicon**, Xcode Command Line Tools, Node.js 24 or newer, Rust and uv. The installer builds and verifies the app, a Python 3.12 environment and the interface for NotchHub. It replaces `/Applications/NEO.app`, installs the runtime under `~/Library/Application Support/NEO` and starts NEO. Local builds are ad-hoc signed. macOS may request fresh permissions after a rebuild.
 
 ```bash
 brew install uv rustup node@24
@@ -65,14 +65,10 @@ rustup default stable
 
 git clone https://github.com/ArnavParashar49/Neo2.0.git
 cd Neo2.0
-uv venv --python 3.12
-uv pip install -r requirements.lock
-uv pip install --no-deps -e .
-.venv/bin/python -m playwright install chromium
 scripts/install-app.sh
 ```
 
-1. Open **Brains & Keys** from the dotted orb in the menu bar or from NotchHub. Connect a provider or choose a local model.
+1. Open **Brains & Keys** from the dotted orb in the menu bar, the chat header or **NotchHub Settings → NEO → Brains & Keys**. Connect a provider or choose a local model. If the menu is missing, quit any separate terminal core and relaunch the app. Only the app that started the core can open its protected settings window.
 2. In **System Settings → Privacy & Security**, allow Accessibility for Mac controls and Screen Recording for visual tasks. Microphone and Camera are needed for their respective features.
 3. Tap **⌥⌘** or press **⌘⇧Space** to open NEO. Type “What time is it?” to check the basics. With wake listening enabled, you can also say “Hey Neo”.
 
@@ -85,6 +81,8 @@ scripts/install-app.sh
 
 <details>
 <summary>Terminal mode, diagnostics and camera setup</summary>
+
+For terminal commands, prepare the [checkout environment](docs/PREVIEW.md#prepare-the-checkout) first.
 
 ```bash
 .venv/bin/python -m neo2 --doctor
@@ -132,11 +130,13 @@ A local voice can still use a cloud model for reasoning. The chat shows the mode
 
 The desktop app pairs a **Rust and Tauri** shell with a **React** interface and a **Python** core. A local router, Laya, helps choose between a direct action, a conversation and a longer task. For screen work, NEO can use Accessibility labels, OCR and screenshots. It checks what changed after actions and can pause for clarification or approval.
 
-### In development
+### Real-time controls and NEO Preview
 
-The separate **NEO Preview** build adds a cursor of its own, background control of supported windows, faster multi-step actions and a live view of the selected window. It can mark up the screen, edit tables and documents, resize images, trim video copies and draw on supported whiteboards. With NotchHub installed, the Preview cursor can use its fox.
+NEO can show its own cursor, control supported windows in the background and follow changes in the selected window while it works. It can mark up the screen, edit tables and documents, resize images, trim video copies and draw on supported whiteboards. With NotchHub installed, the cursor can use its fox. Some apps still need foreground control.
 
-These features are being tested separately. The install instructions above build the public version.
+To opt in on the installed Mac app, add `NEO_REALTIME=true` to `~/.neo/.env` and restart NEO. This enables active-window observation during requests and can change speech timing. Set `NEO_PREVIEW_SCREEN=false` to turn off continuous observation. Remove the opt-in or set it to `false` to return to regular mode. The separate [Preview build](docs/PREVIEW.md) enables the profile by default and has its own macOS permissions. Run only one copy at a time.
+
+See the [release checks](docs/RELEASE.md) for local staging and distribution requirements.
 
 ## Use NEO from your own app
 

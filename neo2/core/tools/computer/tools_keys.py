@@ -4,11 +4,14 @@ accident, keys asked about when they send or run something. Every gate they pass
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
-from neo2.core.agent.registry import ToolContext, ToolOutput
-from neo2.core.config import decide_mode
-from neo2.core.tools.computer import apps, ax, gates, menus, phrases, pointer
+from neo2.core import runtime
+from neo2.core.agent import confirm
+from neo2.core.agent.registry import USERS_WORDS, ToolContext, ToolOutput
+from neo2.core.config import decide_mode, settings
+from neo2.core.tools.computer import apps, ax, background, gates, menus, phrases, pointer, wait
 from neo2.core.tools.computer import input as inp
 from neo2.core.tools.computer._catalog import _p, tool
 
@@ -54,6 +57,19 @@ def _layout() -> None:
         pass
 
 
+async def _editor_ready(pid: int, timeout: float) -> tuple[bool, str | None]:
+    """Return as soon as this app has a writable field. Focus can move during a launch."""
+    def check() -> str:
+        if ax.frontmost_app()[1] != pid:
+            return "Error: the front app changed before I could type."
+        if ax.focused_is_secure():
+            return "Error: the cursor is in a password field — I won't type there."
+        return "ready" if ax.focused_editable() else ""
+
+    state = await wait.until(check, timeout, every=0.025, thread=True)
+    return state == "ready", state if state and state != "ready" else None
+
+
 async def _ensure_text_focus() -> tuple[str | None, bool]:
     """Put the keyboard focus somewhere typeable in the front window of NEO's target app.
 
@@ -71,9 +87,9 @@ async def _ensure_text_focus() -> tuple[str | None, bool]:
         _layout()
         await asyncio.to_thread(inp.hotkey, "cmd+n")  # the front window shows no editor at all: a fresh note/document
         created = True
-        await asyncio.sleep(0.7)
-        if await asyncio.to_thread(ax.focused_editable):
-            return None, created
+        ready, err = await _editor_ready(pid, 0.7)
+        if err or ready:
+            return err, created
         area = await asyncio.to_thread(ax.main_text_area)
     if area is None:
         return f"Error: nothing to type into is focused in {app or 'the front app'} — click into a text field first.", created
@@ -91,8 +107,10 @@ async def _ensure_text_focus() -> tuple[str | None, bool]:
         except pointer.Refused as r:
             return (gates._refuse_protected() if r.protected else str(r)), created
         await asyncio.to_thread(inp.click, *spot)
-        await asyncio.sleep(0.2)
-        if not await asyncio.to_thread(ax.focused_editable):
+        ready, err = await _editor_ready(pid, 0.2)
+        if err:
+            return err, created
+        if not ready:
             return f"Error: I couldn't put the cursor in {app or 'the front app'}'s text — click into it first.", created
     _layout()
     await asyncio.to_thread(inp.hotkey, "cmd+down")  # dictation appends at the end
@@ -120,7 +138,7 @@ async def _type(text: str) -> str:
     """Type text so every line break is a real new line — and never a "send" or a command run.
     Returns what the result should add ("" or why the lines were joined)."""
     app, pid = ax.frontmost_app()
-    role, _ = await asyncio.to_thread(ax.focused_role)
+    role, _ = await asyncio.to_thread(ax.typing_role)
     text = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")  # a typed \r is a Return
     newline, note = await _line_break(app, pid, role) if "\n" in text else ("return", "")
     if not newline:
@@ -131,8 +149,59 @@ async def _type(text: str) -> str:
             await asyncio.to_thread(inp.type_text, line)
         if i < len(lines) - 1:
             await asyncio.to_thread(inp.hotkey, newline)
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.012)
     return note
+
+
+_KEY_STYLE = (
+    r"(?:(?:using|with|as)\s+(?:(?:real|true|individual|physical)\s+)?"
+    r"key\s*(?:strokes?|press(?:es)?|events?)|one\s+(?:key|character)\s+at\s+a\s+time|"
+    r"without\s+(?:pasting|paste|(?:using\s+)?(?:the\s+)?clipboard)|no\s+paste|don['’]?t\s+paste)"
+)
+_KEY_REQUESTS = (
+    rf"{phrases._LEAD}type\s+{phrases._NOT_DICTATION}{phrases._PAYLOAD},?\s+{_KEY_STYLE}{phrases._TAIL}",
+    rf"{phrases._LEAD}type\s+{_KEY_STYLE}[:,]?\s+{phrases._NOT_DICTATION}{phrases._PAYLOAD}{phrases._TAIL}",
+)
+
+
+def _preview_keys(_args=None) -> bool:
+    return (not runtime.library_bound() and not runtime.library_mode()
+            and getattr(settings(), "_realtime_preview", False))
+
+
+async def _requested_keys(a: dict, c: ToolContext) -> str | None:
+    """Only a literal from the user's own request can opt into physical key events."""
+    words = str(c.get(USERS_WORDS) or "").strip()
+    if not words or words != c.user_text.strip() or not _preview_keys() or not re.search(_KEY_STYLE, words, re.I):
+        return None
+    from neo2.core.agent import grounding
+
+    named = grounding.named(words)
+    for pattern in _KEY_REQUESTS:
+        match = re.fullmatch(pattern, named.goal if named else words, re.I)
+        if match:
+            break
+    else:
+        return None
+    raw = match["text"]
+    text = raw[1:-1] if (raw[0], raw[-1]) in {('"', '"'), ("'", "'"), ("“", "”")} else raw
+    if str(a["text"]) not in (raw, text) or a.get("field") or a.get("app") or a.get("replace"):
+        return "Error: select the intended field and request its exact text in one instruction."
+    target = background.current()
+    if named and (not target or named.app.casefold() != target.app.casefold()):
+        return "Error: I couldn't verify the requested window."
+    if not target:
+        if err := await gates._guard_front():
+            return err
+        app, pid = ax.frontmost_app()
+        target = await asyncio.to_thread(background.bind, app, pid) if pid else None
+        if not target:
+            return "Error: I couldn't verify the focused window."
+    inp.refresh_layout(keystrokes=True)
+    try:
+        return await wait.in_thread(ax.insert_text, target, text, protect_document=True, keystrokes=True)
+    except ax.OffLimits as exc:
+        return f"Error: {exc}"
 
 
 @tool(
@@ -150,13 +219,29 @@ async def _type(text: str) -> str:
     ),
     category="computer",
     # (a named field first: "type hello in the search field" keeps the place it names)
-    fast_path=[*menus.FIELD_FAST_PATHS, (phrases._LITERAL_TYPE, {"text": "<text>"}), (phrases._LITERAL_WRITE, {"text": "<text>"})],
+    fast_path=[
+        *menus.FIELD_FAST_PATHS,
+        *((pattern, {"text": "<text>"}, _preview_keys) for pattern in _KEY_REQUESTS),
+        (phrases._LITERAL_TYPE, {"text": "<text>"}), (phrases._LITERAL_WRITE, {"text": "<text>"}),
+    ],
     quiet=True,
     payload=True,
 )
 async def type_text(a: dict, c: ToolContext) -> str | ToolOutput:
     if err := gates._needs_input():
         return err
+    if streamed := await _requested_keys(a, c):
+        # A failed fast path normally hands off to a planner. Some of these keys
+        # may already have arrived, so never replay the passage automatically.
+        if streamed.startswith("Error: "):
+            return confirm.ask_user(streamed.removeprefix("Error: "))
+        return streamed
+    if target := background.current():
+        if a.get("field") or a.get("app"):
+            return "Error: choose a field in the selected window by its id."
+        if c.origin == "agent" and c.get(gates._LIVE_VIEW):
+            return await asyncio.to_thread(ax.insert_text, target, str(a["text"]), protect_document=True)
+        return await asyncio.to_thread(ax.insert_text, target, str(a["text"]))
     if a.get("field"):  # a field by its label: found, gated, set through Accessibility and read back
         return await menus.fill_field(
             str(a["text"]), str(a["field"]), c, app=str(a.get("app") or ""), replace=bool(a.get("replace"))
@@ -166,22 +251,33 @@ async def type_text(a: dict, c: ToolContext) -> str | ToolOutput:
     if err:
         return gates._read_from_screen(c, err)
     # A model's typing is checked: the text where the cursor is should have changed — looked at
-    # twice, since a web or Electron field reports its new text a moment after it shows it.
+    # again if a web or Electron field reports its new text a moment after it shows it.
     watch = c.origin == "agent" and not created
     before = await asyncio.to_thread(ax.focused_element_text) if watch else ""
+    empty = await asyncio.to_thread(ax.focused_empty_field) if not before and text.strip() else None
     note = await _type(text)
-    if watch and before:
-        for wait in (pointer.LOOK_S, pointer.LOOK_AGAIN_S):
-            await asyncio.sleep(wait)
-            if await asyncio.to_thread(ax.focused_element_text) != before:
-                break
-        else:
-            return ToolOutput(
-                f"Typed “{text[:80]}”, but I couldn't confirm it arrived: the text where the cursor is looks "
-                f"the same after {pointer.LOOK_S + pointer.LOOK_AGAIN_S:g}s. Look (ax_tree or a screenshot) "
-                "before typing it again — typing twice would put it in twice.",
-                ok=False,
-            )
+    # Most editors have already updated. Keep the full budget for slow ones.
+    if empty is not None and not await wait.until(
+        lambda: ax.field_has_text(empty), pointer.LOOK_S + pointer.LOOK_AGAIN_S, every=0.025, thread=True
+    ):
+        return ToolOutput(
+            "I couldn't confirm any text reached the empty field. Check the cursor and field before retrying.",
+            ok=False,
+        )
+    if (
+        before
+        and await asyncio.to_thread(ax.focused_element_text) == before
+        and not await wait.until(
+            lambda: ax.focused_element_text() != before, pointer.LOOK_S + pointer.LOOK_AGAIN_S,
+            every=0.04, thread=True,
+        )
+    ):
+        return ToolOutput(
+            f"Typed “{text[:80]}”, but I couldn't confirm it arrived: the text where the cursor is looks "
+            f"the same after {pointer.LOOK_S + pointer.LOOK_AGAIN_S:g}s. Look (ax_tree or a screenshot) "
+            "before typing it again — typing twice would put it in twice.",
+            ok=False,
+        )
     return f"Typed “{text[:80]}”{note}" + (" into a new note." if created else ".") + gates._input_doubt()
 
 
@@ -243,6 +339,9 @@ async def hotkey(a: dict, c: ToolContext) -> str:
     if err := gates._needs_input():
         return err
     keys, want = str(a["keys"]), str(a.get("app") or "")
+    target = background.current()
+    if target and want and want.casefold() != target.app.casefold():
+        return "Error: this shortcut names a different app."
     if a.get("after") == "input":
         from neo2.core.agent.registry import registry as _reg
 
@@ -256,7 +355,7 @@ async def hotkey(a: dict, c: ToolContext) -> str:
     specific = want not in ("", "browser", "browser|finder", "document", "tabs")
     if err := await gates._guard_front(want if specific else ""):
         return err
-    front_name, front_pid = ax.frontmost_app()
+    front_name, front_pid = (target.app, target.pid) if target else ax.frontmost_app()
     front = front_name.lower()
     browsers = await asyncio.to_thread(_browser_names) if want in ("browser", "browser|finder", "tabs") else set()
     if want == "browser" and front not in browsers:
@@ -272,15 +371,27 @@ async def hotkey(a: dict, c: ToolContext) -> str:
         if err := await gates._guard_front(browser):
             return err
     try:
-        inp.parse_chord(keys)
+        flags, key = inp.parse_chord(keys)
+        if target and flags & inp.mods_flags("cmd") and key in {"tab", "space", "c", "x", "v", "h", "m"}:
+            return "Error: that shortcut can change app focus or use the shared clipboard."
     except ValueError as e:
         return f"Error: {e}"  # an unknown modifier or key: nothing pressed, never the bare key
-    name, pid = ax.frontmost_app()
+    name, pid = (target.app, target.pid) if target else ax.frontmost_app()
     if gate := await gates._ask_before_keys(a, keys, name, c, pid):
         return gate
     before = await gates._watch(c, pid, []) if _may_change_scene(keys) else None
     _layout()
-    out = await asyncio.to_thread(inp.hotkey, keys)
+    if field := c.get(gates._RETURN_FIELD):
+        def dispatch(*, cancel):
+            if (not target or keys != "return" or not target.valid() or ax.secure(field.ref)
+                    or ax._attr(field.ref, "AXValue") != field.value
+                    or not ax._same(target.focus(), field.ref) or cancel.is_set()):
+                return "Error: the input changed before Return."
+            return inp.hotkey(keys)
+
+        out = await wait.in_thread(dispatch)
+    else:
+        out = await asyncio.to_thread(inp.hotkey, keys)
     if before is not None and not out.startswith("Error"):
         out += await gates._changes(before, pid, c)  # ⌘N may open a window, or a sheet that waits for an answer
     return out + ("" if out.startswith("Error") else gates._input_doubt())

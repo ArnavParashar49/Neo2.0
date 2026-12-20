@@ -267,7 +267,7 @@ export class Fx {
       this.travelEnd = performance.now() + 60;
       return;
     }
-    const dur = clamp(160 + d * 0.35, 180, 560);
+    const dur = clamp(48 + d * 0.09, 55, 90);
     this.anims = [
       this.ox.animate([{ transform: `translateX(${from.x}px)` }, { transform: `translateX(${to.x}px)` }], { duration: dur, easing: "cubic-bezier(.3,.7,.2,1)" }),
       this.oy.animate([{ transform: `translateY(${from.y}px)` }, { transform: `translateY(${to.y}px)` }], { duration: dur, easing: "cubic-bezier(.5,.1,.3,1)" }),

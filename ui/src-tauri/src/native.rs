@@ -75,6 +75,65 @@ unsafe fn order_front(ns_window: *mut AnyObject) {
     let _: () = msg_send![ns_window, orderFrontRegardless];
 }
 
+// One normal settings window, on the Space where the user opened it. Joining
+// all Spaces conflicts with moveToActiveSpace. Full-screen modes are exclusive.
+fn settings_spaces(previous: usize) -> usize {
+    const JOIN_ALL: usize = 1;
+    const MOVE_TO_ACTIVE: usize = 1 << 1;
+    const FULL_PRIMARY: usize = 1 << 7;
+    const FULL_AUXILIARY: usize = 1 << 8;
+    const FULL_NONE: usize = 1 << 9;
+    (previous & !(JOIN_ALL | FULL_PRIMARY | FULL_NONE)) | MOVE_TO_ACTIVE | FULL_AUXILIARY
+}
+
+/// Bring forward only the settings window, never the hidden chat. The host
+/// yields activation to this process when a request comes from the notch.
+pub fn reveal_keys(window: &tauri::WebviewWindow) -> bool {
+    if MainThreadMarker::new().is_none() || window.label() != crate::keys::LABEL {
+        return false;
+    }
+    let Ok(raw) = window.ns_window() else { return false };
+    let ns = raw as *mut AnyObject;
+    if ns.is_null() {
+        return false;
+    }
+    // SAFETY: the window is live and all AppKit calls run synchronously on the main thread.
+    unsafe {
+        let previous: usize = msg_send![ns, collectionBehavior];
+        let _: () = msg_send![ns, setCollectionBehavior: settings_spaces(previous)];
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let hidden: Bool = msg_send![app, isHidden];
+        if hidden.as_bool() {
+            let _: () = msg_send![app, unhideWithoutActivation];
+        }
+        let mini: Bool = msg_send![ns, isMiniaturized];
+        if mini.as_bool() {
+            let _: () = msg_send![ns, deminiaturize: std::ptr::null_mut::<AnyObject>()];
+        }
+        let screen: *mut AnyObject = msg_send![ns, screen];
+        if screen.is_null() {
+            let _: () = msg_send![ns, center];
+        }
+        let modern: Bool = msg_send![app, respondsToSelector: sel!(activate)];
+        if modern.as_bool() {
+            let _: () = msg_send![app, activate];
+        } else {
+            let _: () = msg_send![app, activateIgnoringOtherApps: true];
+        }
+        order_front(ns);
+        let _: () = msg_send![ns, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+    }
+    true
+}
+
+#[test]
+fn settings_move_to_the_current_space_without_incompatible_flags() {
+    let expected = 2 | 32 | 256;
+    for previous in [32, 32 | 1 | 128, 32 | 512, expected] {
+        assert_eq!(settings_spaces(previous), expected);
+    }
+}
+
 #[tauri::command]
 pub fn show_quiet(app: tauri::AppHandle, window: tauri::WebviewWindow) -> Result<(), String> {
     if crate::in_notch(&app) {

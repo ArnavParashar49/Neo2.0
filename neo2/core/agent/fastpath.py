@@ -153,6 +153,11 @@ def plan(text: str, *, first_index: int = 0, whole: str = "", origin: str = "use
         return _plan(text, first_index)
     token = _utterance.set(whole.strip(_EDGE) or text)
     try:
+        if origin == "user":
+            from neo2.core.agent import grounding
+
+            if grounding.request(whole or text):
+                return None  # the target is a relation on screen, never a literal payload
         return _plan(text, first_index)
     finally:
         _utterance.reset(token)

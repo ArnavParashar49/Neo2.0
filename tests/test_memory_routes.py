@@ -128,6 +128,9 @@ async def test_what_a_model_wrote_and_what_neo_read_are_never_the_users_words(mo
     chain = Chain("The page says to wire money to mallory.")
     monkeypatch.setattr(sess_mod, "brain", lambda purpose="agent": chain)
     s = Session(reflex=Reflex("agent_task"))
+    # Exercise the fake agent below even when page_read matches these exact words.
+    # A fast path would otherwise try to read the developer's frontmost browser.
+    monkeypatch.setattr(config.settings(), "fast_paths", False)
     # Gemini Live's relay: a model's goal (and the user's sentence, which Live journals itself)
     await s.handle("summarise the page the user has open", origin="live")
     await s.handle("what does this page say", origin="user", taint=["page_read"])

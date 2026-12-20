@@ -8,7 +8,7 @@ Design notes that came out of real use:
 - The mic goes up to the model only after "Neo" (or the hotkey / push-to-talk): `_listening`.
   Typed words still get Live's spoken answer, but the session they open is deaf — nothing from
   the room is streamed until the wake word. After a wake, `listen_timeout_s` with no words
-  transcribed closes the session again; the room's noise never keeps it open (`_silence_watch`).
+  transcribed closes the session again. Preview grants ongoing speech a bounded extension.
 - Half-duplex: while NEO's own audio is playing (plus a short tail) the mic is NOT streamed to
   Live, otherwise the model hears itself, interrupts itself and the transcript fills with echoes.
   That mute starts the moment the model's reply has a voice in it — even while that voice is
@@ -75,7 +75,7 @@ from neo2.core.events import NeoState, bus
 from neo2.core.reflex import is_bare_stop, outcomes
 from neo2.core.reflex.schema import asks_something
 from neo2.core.voice import wakegate
-from neo2.core.voice.audio import Mic, OnDemandMic, Speaker, rms
+from neo2.core.voice.audio import MIC_RATE, Mic, OnDemandMic, Speaker, rms
 from neo2.core.voice.spoken import Asked, ok_line, speakable
 from neo2.core.voice.wake import WakeSpotter
 
@@ -121,6 +121,8 @@ _DIRECT_TOOLS = {
 # tool -> the task kind that makes it a direct tool once the user switched the kind on
 _DIRECT_WHEN_ON = {"calendar_add": "add_event"}
 _IDLE_CLOSE_S = 90.0
+_WARM_S = 45.0  # after the ordinary listen window: keep only the transport, no room audio
+_DESKTOP = {"open_app", "open_url", "type_text", "hotkey", "click_text", "scroll", "menu_command"}
 _IDEM_S = 30.0  # the same idempotent action again within this long is a retry: skipped
 _HOLD_S = 1.2  # a command's reply is held this long: if no tool call comes, it was a real reply
 # Told to say nothing, the model often sends a turn of near-silent audio instead. Below this level
@@ -128,13 +130,9 @@ _HOLD_S = 1.2  # a command's reply is held this long: if no tool call comes, it 
 _VOICE_RMS = 0.006
 _THINK_SETTLE_S = 2.5  # "thinking" for a reply the user will hear; back to listening if none comes
 _LANE_S = 30.0  # how long the model's calls for a sentence NEO ran itself are skipped
-_SETTLE_S = 0.3  # no new words for this long after the model starts answering = sentence over
+_SETTLE_S = 0.3  # quiet transcript plus the model starting its answer = sentence over
 _ROUTINE_SETUP_SETTLE_S = 1.2  # let a spoken routine definition finish before saving it…
 _ROUTINE_SETUP_MAX_S = 12.0  # …however long the user keeps adding to it
-# The server's end-of-turn silence. Every reply waits this long after the user stops, so it stays
-# short; a routine definition said with pauses ("…open Notion … Safari … and YouTube") arrives as
-# several sentences, which the routine collector puts back together (_routine_transcript_after_pause).
-_LIVE_VAD_SILENCE_MS = 700
 # After a check-in NEO listens `seconds` for a reply to start; the whole reply gets this much more,
 # then the session closes whatever the room keeps saying (a TV, a call): see _silence_watch.
 _CHECKIN_REPLY_S = 10.0
@@ -145,6 +143,8 @@ _RECONNECT_WINDOW_S = 10.0
 # A voice the local detector hears right as the listen window runs out gets this long for the
 # server to transcribe it before the session closes. Noise alone never holds it longer than that.
 _TRANSCRIBE_GRACE_S = 1.5
+_PREVIEW_SPEECH_LIMIT_S = 30.0  # ceiling for detector activity without a single Live word
+_PREVIEW_FINAL_GRACE_S = 2.5  # measured from the last voiced frame, including network latency
 _PLAYBACK_TAIL_S = 0.35  # keep the mic muted this long after NEO stops talking (room echo)
 _BARGE_IN_GRACE_S = 1.5  # ignore "stop" for the first moment of NEO's own speech (echo onset)
 _CONTEXT_S = 600.0  # spoken context older than this isn't "just now"
@@ -325,7 +325,16 @@ def _live_extra() -> str:
     (browse) isn't mentioned."""
     opened, examples = _SITE_WORDS[decide_mode("web_search") == "on"]
     apps = any(decide_mode(k) == "on" for k in ("write_note", "add_reminder", "add_event"))
-    return _LIVE_EXTRA.format(
+    from neo2.core.agent import grounding
+
+    screen_hint = (
+        "For requests about items on screen, including relative positions and visible media, "
+        "use agent_task with the user's exact words. Only use play_music for a named search. "
+        "When a service fails, report only the specific provider limits returned by the tool. "
+        "Never infer a reset time or apply one provider's retry time to other services. "
+        if grounding.enabled() else ""
+    )
+    return screen_hint + _LIVE_EXTRA.format(
         opened=opened,
         site_examples=examples,
         task_apps=_TASK_APPS if apps else "",
@@ -439,12 +448,14 @@ def _plan(text: str) -> list[tuple[str, dict]] | None:
     a song, a search) is never cut short — "play Pray for Me" is left to the model, not run as "Pray".
     "Can you …?" runs here only when it names what to act on: "can you open YouTube?" asks for
     YouTube, "can you open files?" may be a question about NEO — the model decides that one."""
-    from neo2.core.agent import fastpath
+    from neo2.core.agent import fastpath, grounding
 
     head, lead = _head(text)
     core = _core(text)[0]
     if _TRAILING_JOIN.search(core):
         return None  # "close this tab and please…": the sentence isn't over
+    if grounding.request(text):
+        return None
     steps = fastpath.plan(head)
     if _POLITE_TAIL.search(head):
         plain = fastpath.plan(core)
@@ -699,6 +710,9 @@ def _join_parts(parts: list[str]) -> str:
 
 class LiveVoice(OnDemandMic):
     handles_text = True  # typed text is sent into the Live session so it answers aloud
+    _parked_at = 0.0
+    _local_commands = None
+    _wake_ready: asyncio.Event | None = None
     # speech gate (see _turn_gate): per model turn "open" | "hold" | "mute"
     _gate: str | None = None
     _last_heard_at = 0.0  # the user's latest transcribed words
@@ -710,8 +724,10 @@ class LiveVoice(OnDemandMic):
     _think_seq = 0  # bumps with every "thinking": only the latest one's settle may end it
     # command lane (see _maybe_command_lane) — tied to sentences by number, never by their text
     _utt_id = 0  # bumps with every new sentence (spoken or typed)
+    _typed_utt = -1
     _calls_this_turn = 0  # model tool calls since the last turn_complete
     _lane_tried_utt = -1  # the sentence the lane last looked at
+    _stopped_utt = -1  # discard late tool calls for a command the user stopped
     _lane_utt = -1  # the sentence the lane is doing
     _lane_at = 0.0
     _own_utt = -1  # the sentence whose words an agent_task call already ran as the user's own
@@ -738,6 +754,7 @@ class LiveVoice(OnDemandMic):
     _gate_held: list[bytes] | None = None  # (NEO_WAKE_GATE=on) the frames after it, until a voice confirms it
     _words_at = 0.0  # the user's latest words this session: transcribed by the server, or typed
     _last_voice_at = 0.0  # the local detector last heard a voice in the room (anyone's)
+    _speech_samples = 0
     _turn_audio = False  # the model's current turn has a voice in it (playing, or held by the gate)
     # memory (see the module doc)
     _journaled_utt = -1  # the sentence whose words are in the journal already
@@ -811,22 +828,31 @@ class LiveVoice(OnDemandMic):
         except Exception as e:  # noqa: BLE001 — fall back to the energy gate
             print(f"[live] silero VAD unavailable ({e}); using energy gate for the listen timeout")
         try:
-            self._mic_begin()  # open now only if "Neo" is listened for
+            await self._mic_begin()  # open now only if "Neo" is listened for
             self.spk.start()
         except Exception:
             self.mic.stop()  # never leave the microphone open behind a voice that didn't start
             self.spk.close()
             raise
+        s = settings()
+        if s._realtime_preview and s.preview_local_stt and s.live_command_lane and s.fast_paths:
+            from neo2.core.voice.preview import LocalCommands
+
+            self._local_commands = LocalCommands(self._local_guess, s.speech_end_ms)
+            self._local_commands.start(s.stt_model)
         self._tasks.append(asyncio.create_task(self._mic_loop()))
 
     async def probe(self) -> None:
-        """Open + close a session once to verify the free tier allows Live."""
-        cfg = gt.LiveConnectConfig(response_modalities=["TEXT"])
+        """Check the same audio modality the real session requests, without sending audio."""
+        cfg = gt.LiveConnectConfig(response_modalities=["AUDIO"])
         async with self._client.aio.live.connect(model=settings().gemini_live_model, config=cfg):
             pass
 
     async def close(self) -> None:
         self._closing = True
+        if self._local_commands is not None:
+            self._local_commands.close()
+            self._local_commands = None
         for t in self._tasks + list(self._tool_tasks.values()):
             t.cancel()
         self._mic_shut = True  # (the session's end must not find a microphone to close, or open)
@@ -849,8 +875,20 @@ class LiveVoice(OnDemandMic):
             self._checkin_listening, self._checkin_until = False, 0.0
         self._listening = True
         self._woke_at = time.time()
+        self._speech_samples = 0
+        self._last_voice_at = 0.0
         # (With the wake word off the microphone is closed while NEO is idle: it opens with the session.)
-        heard, _ = await asyncio.gather(self._mic_on(source), self._ensure_session())
+        # A spoken wake already blocks _mic_loop. A button or hotkey runs on another task:
+        # let the same bounded mic queue keep the first words while the connection opens.
+        ready = self._wake_ready = asyncio.Event()
+        try:
+            heard, _ = await asyncio.gather(self._mic_on(source), self._ensure_session())
+        finally:
+            if self._wake_ready is ready:
+                self._wake_ready = None
+                if not self._live:
+                    self._listening = False
+            ready.set()
         if not heard:
             self._listening = False  # nothing can be heard: the orb doesn't claim to listen
             if not self._mic_shut:
@@ -921,13 +959,20 @@ class LiveVoice(OnDemandMic):
     async def push_to_talk(self, on: bool) -> None:
         self._ptt = on
         if on:
+            if settings()._realtime_preview and (self._speaking or self._reply_coming() or self.spk.playing.is_set()):
+                await self.interrupt()
             await self.wake("ptt")
 
     async def interrupt(self) -> None:
         """Stop playback and cancel any agent task the model kicked off."""
         speaking = self._speaking or self.spk.playing.is_set()
-        early = time.time() - self._speaking_since <= outcomes.EARLY_S if speaking else None
-        outcomes.stop((self._label or {}).get("id", ""), early=early)
+        early().stop_stream()
+        if self._local_commands is not None:
+            self._local_commands.stop_guessing()
+        if self._turn_open:
+            self._stopped_utt = self._lane_tried_utt = self._utt_id
+        cut_short = time.time() - self._speaking_since <= outcomes.EARLY_S if speaking else None
+        outcomes.stop((self._label or {}).get("id", ""), early=cut_short)
         self.spk.interrupt()
         self._speaking = self._turn_audio = False
         # The rest of this turn stays unheard: what the gate was still holding, and the chunks
@@ -946,7 +991,7 @@ class LiveVoice(OnDemandMic):
     async def inform(self, text: str) -> None:
         """Something happened outside the conversation (the user answered NEO's question on the
         overlay): let the model know so it can say how it went."""
-        if not self._live:
+        if not self._live or self._parked_at:
             await bus().say(text[:600], final=True)  # the session has closed: at least show it
             self._journal_reply(text[:600])  # (NEO's own words: what came of the user's answer)
             return
@@ -1046,6 +1091,24 @@ class LiveVoice(OnDemandMic):
     async def send_text(self, text: str) -> None:
         """Typed words: Live answers them aloud as before, but a session opened for them is deaf —
         the mic isn't streamed until the user says "Neo" (see _listening)."""
+        if settings().live_command_lane and confirm.peek() is None:
+            # A cold Live connection can take seconds. A fully specified desktop action can
+            # go through the ordinary typed session, including its history and stop handling.
+            from neo2.core.agent import fastpath, grounding
+            from neo2.core.tools import routines
+
+            steps = _command_steps(text)
+            if (
+                (grounding.request(text) or (
+                    (self._live is None or self._parked_at) and not self._listening
+                    and steps and all(t in _DESKTOP for t, _ in steps)
+                ))
+                and settings().fast_paths and not fastpath.lens_takes_voice()
+                and not routines.is_setup_request(text) and not routines.match(text)
+                and steps == fastpath.plan(text, origin="user")
+            ):
+                await self._on_text(text)
+                return
         await self._ensure_session()
         if not self._live:
             await self._on_text(text)  # Live is down: fall back to the text session
@@ -1056,6 +1119,7 @@ class LiveVoice(OnDemandMic):
         self._last_activity = self._last_user_speech = self._last_heard_at = self._words_at = time.time()  # typed = said
         self._new_question()
         self._new_sentence()
+        self._typed_utt = self._utt_id
         self._calls_this_turn = 0
         self._utterance = text
         self._remember_line("user", text)
@@ -1083,6 +1147,17 @@ class LiveVoice(OnDemandMic):
     async def _ensure_session(self) -> None:
         async with self._connect_lock:  # concurrent wake/ptt/send_text must share one session
             if self._live:
+                if self._parked_at:
+                    self._parked_at = 0.0
+                    self._session_open = self._last_user_speech = self._last_activity = time.time()
+                    self._words_at = self._last_voice_at = 0.0
+                    self._agent_session.voice_owned = True
+                    if self._vad is not None:
+                        self._vad.reset_states()
+                    self._vad_buf = np.zeros(0, dtype=np.float32)
+                    if self._local_commands is not None:
+                        self._local_commands.reset()
+                    print("[preview] reused Live connection")
                 return
             s = settings()
             self._closing = False
@@ -1106,7 +1181,7 @@ class LiveVoice(OnDemandMic):
                 output_audio_transcription=gt.AudioTranscriptionConfig(),
                 realtime_input_config=gt.RealtimeInputConfig(
                     automatic_activity_detection=gt.AutomaticActivityDetection(
-                        silence_duration_ms=_LIVE_VAD_SILENCE_MS, prefix_padding_ms=200
+                        silence_duration_ms=s.speech_end_ms, prefix_padding_ms=200
                     )
                 ),
             )
@@ -1136,6 +1211,8 @@ class LiveVoice(OnDemandMic):
             self._connect_failures = 0
             self._live_cm, self._live = cm, live
             self._last_activity = self._session_open = self._last_user_speech = time.time()
+            self._last_voice_at = 0.0
+            self._speech_samples = 0
             self._words_at = 0.0  # nothing said to this session yet
             self._turn_open, self._utterance, self._turn_audio = False, "", False
             self._new_question()
@@ -1144,13 +1221,17 @@ class LiveVoice(OnDemandMic):
                 self._vad.reset_states()
             self._vad_buf = np.zeros(0, dtype=np.float32)
             self._agent_session.voice_owned = True
+            self._tasks = [t for t in self._tasks if not t.done()]
             self._tasks.append(asyncio.create_task(self._recv_loop(live)))
             self._tasks.append(asyncio.create_task(self._idle_watch(live)))
             self._tasks.append(asyncio.create_task(self._silence_watch(live)))
-            self._tasks.append(asyncio.create_task(self._early_ticker(live)))
             await self._refresh_state()
 
     async def _close_session(self) -> None:
+        early().stop_stream()
+        self._parked_at = 0.0
+        if self._local_commands is not None:
+            self._local_commands.reset()
         self._file_label()
         self._new_question()
         self._finish_checkin_playback(False)
@@ -1216,6 +1297,8 @@ class LiveVoice(OnDemandMic):
         """The backstop: nothing from either side for `_IDLE_CLOSE_S`, whatever the state."""
         while self._live is live:
             await asyncio.sleep(5)
+            if self._live is not live:
+                return
             busy = self.spk.playing.is_set() or any(not t.done() for t in self._tool_tasks.values())
             if not busy and time.time() - self._last_activity > _IDLE_CLOSE_S:
                 print(f"[voice] nothing for {_IDLE_CLOSE_S:.0f}s; idle")
@@ -1224,15 +1307,6 @@ class LiveVoice(OnDemandMic):
                 return
 
     # ---- audio in ---------------------------------------------------------------------
-    async def _early_ticker(self, live) -> None:
-        """Let the early actor notice a clause that has gone quiet even if no new words arrive."""
-        while self._live is live:
-            await asyncio.sleep(0.15)
-            try:
-                await early().tick()
-            except Exception as e:  # noqa: BLE001
-                print(f"[early] {str(e)[:80]}")
-
     async def _silence_watch(self, live) -> None:
         """Close the session once the user has had `listen_timeout_s` (settings) to say something
         and hasn't. In plain words:
@@ -1249,11 +1323,18 @@ class LiveVoice(OnDemandMic):
           message.
         * The local voice detector refreshes the clock only while the user's own sentence is
           still open (the server transcribed words and hasn't finished the turn), so a pause
-          mid-sentence doesn't cut them off. Otherwise a voice in the room can delay the close
-          by `_TRANSCRIBE_GRACE_S` at most — time for the server to transcribe words that began
-          right at the end of the window — and never extend it."""
+          mid-sentence doesn't cut them off. Preview also allows a bounded wait
+          for sustained speech before the first transcript arrives."""
         while self._live is live:
             await asyncio.sleep(0.25)
+            if self._live is not live:
+                return
+            if self._parked_at:
+                if not self._listening and time.monotonic() - self._parked_at >= _WARM_S:
+                    self._closing = True
+                    await self._close_session()
+                    return
+                continue
             timeout = self._listen_timeout_override
             if timeout is None:
                 timeout = settings().listen_timeout_s
@@ -1274,6 +1355,8 @@ class LiveVoice(OnDemandMic):
             quiet = now - max(self._woke_at, self._quiet_since())
             if quiet <= timeout:
                 continue
+            if self._awaiting_speech(now, quiet, timeout):
+                continue
             if now - self._last_voice_at < _TRANSCRIBE_GRACE_S and quiet <= timeout + _TRANSCRIBE_GRACE_S:
                 continue  # a voice right now: the server may still be transcribing it
             if self._words_at:
@@ -1284,9 +1367,40 @@ class LiveVoice(OnDemandMic):
                 )
             else:
                 print(f"[voice] nothing said for {timeout:.0f}s; idle")
+                if (settings()._realtime_preview and self._listening and not self._checkin_listening
+                        and self._speech_samples >= MIC_RATE):
+                    await bus().note("I heard speech but didn't get the words. Can you repeat the request?")
+            if (getattr(settings(), "_realtime_preview", False) and self._words_at and not self._turn_open
+                    and not self._checkin_listening and not self._checkin_turn and not self._result_pending
+                    and not self._closing and not self._wake_ready and not confirm.peek()):
+                # Only a completed turn can be parked. Resume requires an explicit wake or typed turn.
+                self._gate_done()
+                self._file_label()
+                early().stop_stream()
+                self._listening = self._agent_session.voice_owned = False
+                self._parked_at = time.monotonic()
+                if self._local_commands is not None:
+                    self._local_commands.reset()
+                await self._refresh_state()
+                await self._mic_idle()
+                continue
             self._closing = True
             await self._close_session()
             return
+
+    def _awaiting_speech(self, now: float, quiet: float, timeout: float) -> bool:
+        """A long first sentence often yields no server text until *after* the last word.
+
+        Don't reset the session clock on room noise. Require sustained speech,
+        stop extending shortly after it ends, and keep a hard upper bound.
+        """
+        return bool(
+            settings()._realtime_preview and self._listening and not self._checkin_listening
+            and not self._checkin_turn and self._listen_timeout_override is None
+            and self._speech_samples >= MIC_RATE * .3 and self._last_voice_at >= self._woke_at
+            and 0 <= now - self._last_voice_at < _PREVIEW_FINAL_GRACE_S
+            and quiet < max(timeout, _PREVIEW_SPEECH_LIMIT_S)
+        )
 
     def _quiet_since(self) -> float:
         """The last moment either side of the conversation did something."""
@@ -1361,6 +1475,10 @@ class LiveVoice(OnDemandMic):
                 return
             if await self._mic_idle():
                 continue  # the wake word is off and nothing is listening: closed until summoned
+            if self._wake_ready is not None and not self._live:
+                await self._wake_ready.wait()
+                if not self._live or not self._listening:
+                    continue  # this wake failed, never forward its audio to a later session
             hit = self._wake.feed(frame)
             if self._live and _song_listening():
                 # NEO is listening for a song for the user (neo2.core.tools.music, its own stream): the
@@ -1388,16 +1506,46 @@ class LiveVoice(OnDemandMic):
                         print(f"[live] wake failed: {e}")
                 continue
             voiced = self._hear(frame)
+            self._speech_samples += voiced
             if self._wake_gate is not None:  # a spoken "Neo" a moment ago: did a voice follow it?
                 self._wake_gate.feed(voiced, len(frame) // 2)
                 if self._wake_gate.mode == "on" and await self._held_back(frame):
                     continue
+            if (self._local_commands is not None and not self._checkin_listening and not self._checkin_turn
+                    and not self._local_commands.feed(frame, voiced, held=self._ptt)):
+                continue
             try:
                 await self._live.send_realtime_input(
                     audio=gt.Blob(data=frame, mime_type="audio/pcm;rate=16000")
                 )
             except Exception as e:  # noqa: BLE001
                 await self._lost(self._live, f"send failed: {str(e)[:100]}")
+
+    def _local_guess(self, text: str, ended: bool) -> None:
+        """Race only actions already authorized for partial speech, never clicks or free text."""
+        from neo2.core.agent import fastpath
+        from neo2.core.tools.routines import is_setup_request, match
+
+        if (not self._live or not self._listening or self._mic_muted() or self._checkin_listening
+                or self._turn_open or getattr(self, "_calls_this_turn", 0) or self._tool_tasks
+                or self._routine_claim is not None or confirm.peek()
+                or fastpath.lens_takes_voice() or is_setup_request(text) or match(text)):
+            return
+        first = fastpath.SPLIT.split(text, maxsplit=1)[0].strip(" ,.;!?")
+        hit = fastpath.match(first)
+        if not hit or hit[0] not in {"open_app", "volume", "brightness"}:
+            return
+        if hit[0] == "open_app" and "." in hit[1].get("target", ""):
+            return  # wait for the authoritative transcript before visiting a site
+        if hit[0] == "open_app" and settings()._realtime_preview:
+            from neo2.core.agent.command_text import installed_name
+
+            if not installed_name(hit[1]["target"]):
+                return  # an ambiguous prefix may be a URL or just part of a longer app name
+        if ended and first == text.strip(" ,.;!?"):
+            early().local_pause(first)
+        else:
+            early().partial(text, local=True)
 
     # ---- the wake gate (neo2.core.voice.wakegate) ------------------------------------------------
     def _arm_gate(self) -> None:
@@ -1479,6 +1627,8 @@ class LiveVoice(OnDemandMic):
             # Re-enter it for as long as the session lives; a real disconnect raises instead.
             while self._live is live:
                 async for msg in live.receive():
+                    if self._live is not live:
+                        return
                     await self._on_message(msg, user_buf, model_buf, live)
         except asyncio.CancelledError:
             raise
@@ -1486,10 +1636,21 @@ class LiveVoice(OnDemandMic):
             await self._lost(live, f"receive ended: {str(e)[:100]}")
 
     async def _on_message(self, msg, user_buf: list[str], model_buf: list[str], live) -> None:
+        if self._parked_at:
+            return  # no late tool calls, transcripts or playback while idle
         self._last_activity = time.time()
         sc = msg.server_content
+        if self._local_commands is not None:
+            interim = getattr(sc, "interim_input_transcription", None)
+            if sc and (sc.input_transcription or interim):
+                words = (getattr(getattr(sc, "input_transcription", None), "text", "") or
+                         getattr(interim, "text", "") or "")
+                self._local_commands.observe("".join(user_buf) + words)
         if sc:
             if sc.interrupted:
+                early().stop_stream()
+                if self._local_commands is not None:
+                    self._local_commands.reset()
                 print("[live] server-side interruption")
                 talked_over = self._speaking and time.time() - self._speaking_since <= outcomes.EARLY_S
                 outcomes.barge_in((self._label or {}).get("id", ""), early=talked_over)
@@ -1524,9 +1685,11 @@ class LiveVoice(OnDemandMic):
                 # command the early actor may run as it is said.
                 checkin_reply = self._utt_id == self._checkin_utt
                 setup = self._routine_part(self._utterance) or is_setup_request(self._utterance)
-                if not (checkin_reply or setup):
-                    early().feed(self._utterance)  # the 150 ms ticker acts on it — never inline here
                 finished = getattr(sc.input_transcription, "finished", False)
+                if finished or checkin_reply or setup:
+                    early().stop_stream()
+                else:
+                    self._partial(self._utterance)
                 if not checkin_reply and (finished or setup):
                     # Routine setup can span several committed transcription chunks. Claim it as
                     # soon as the intent is clear, then let the quiet-window collector use the
@@ -1534,13 +1697,18 @@ class LiveVoice(OnDemandMic):
                     self._maybe_command_lane(self._utterance, settled=False)
                 if finished and not checkin_reply:
                     self._recall_for(live, self._utterance)
+            elif user_buf and getattr(sc.input_transcription, "finished", False):
+                # A final marker can arrive separately from the last committed words.
+                early().stop_stream()
+                if self._utt_id != self._checkin_utt:
+                    self._maybe_command_lane(self._utterance, settled=False)
+                    self._recall_for(live, self._utterance)
             interim = getattr(sc, "interim_input_transcription", None)
-            if interim and interim.text:  # words as they're being said, before they're committed
+            if interim and interim.text and not getattr(sc.input_transcription, "finished", False):
                 self._turn_open = True
                 self._listen_timeout_override = None
                 self._last_user_speech = self._words_at = self._last_heard_at = time.time()
-                if not self._checkin_listening and self._routine_claim is None:
-                    early().feed("".join(user_buf) + " " + interim.text)
+                self._partial("".join(user_buf) + " " + interim.text)
             if (sc.model_turn or sc.output_transcription) and self._gate is None and self._utterance and (
                 self._last_response_at <= self._last_heard_at
             ):
@@ -1556,6 +1724,16 @@ class LiveVoice(OnDemandMic):
                     if part.inline_data and part.inline_data.data:
                         await self._model_audio(part.inline_data.data, user_buf, model_buf)
             if sc.turn_complete:
+                # Live can finish a normal turn without a transcription.finished
+                # packet. Only committed user words may complete a desktop plan.
+                # A timeout or an interim transcript alone is never sufficient.
+                if (user_buf and not sc.interrupted
+                        and not getattr(sc, "waiting_for_input", False)
+                        and getattr(sc, "turn_complete_reason", None) in (None, "TURN_COMPLETE_REASON_UNSPECIFIED")
+                        and getattr(settings(), "_realtime_preview", False)):
+                    self._finish_desktop_command("".join(user_buf))
+                if self._local_commands is not None:
+                    self._local_commands.reset()
                 if self._gate == "hold":
                     # A spoken reply with no tool call at all ("you're welcome"): it was conversation.
                     await self._open_gate(model_buf, final=True)
@@ -1566,6 +1744,7 @@ class LiveVoice(OnDemandMic):
                     self._voiced_action = (self._asked[0], "".join(model_buf), time.time())
                 self._turn_open = False
                 self._last_turn_end = time.time()
+                self._speech_samples = 0
                 said = "".join(user_buf)
                 # A check-in's own line, or the user's reply to it and NEO's answer: said and shown,
                 # never kept (the journal is put back into every session's instruction that day).
@@ -1616,14 +1795,32 @@ class LiveVoice(OnDemandMic):
                 # Don't block the receive loop on playback — server-side events must keep flowing.
                 asyncio.create_task(self._after_playback())
         if msg.tool_call:
+            early().stop_stream()  # the model got here first; no pending partial may race it
             said = self._utterance or "".join(user_buf)  # this turn's own words (the camera's only)
+            opening = False
+            if said and not self._calls_this_turn:
+                from neo2.core.agent import grounding
+
+                desktop = self._desktop_text(said)
+                if (grounding.request(desktop) or self._incomplete_address(said)
+                        or (desktop != said and desktop.startswith("Go to "))):
+                    self._finish_desktop_command(said)
+                elif grounding.enabled() and self._desktop_ready(said):
+                    # The model may launch a site before the rest of a sentence arrives.
+                    # Let the early actor keep a claim for the eventual whole request.
+                    prefix = _command_steps(said)
+                    if (prefix and len(prefix) == 1 and prefix[0][0] == "open_app"
+                            and any(fc.name in {"open_app", "open_url"} for fc in msg.tool_call.function_calls or [])):
+                        early().local_pause(_core(said)[0])
+                        opening = True
             asked = said or (self._label or {}).get("text", "")
             self._note_request(said)  # (before the calls run: a song call spends its retry)
             calls = list(msg.tool_call.function_calls or [])
-            if self._lane_owns(asked):
-                # NEO is already doing this sentence itself: the model's calls for it are redundant.
+            stopped = self._utt_id == self._stopped_utt
+            if stopped or opening or self._lane_owns(asked):
+                # The user stopped this sentence or NEO is already doing it itself.
                 for fc in calls:
-                    asyncio.create_task(self._skip_call(live, fc))
+                    asyncio.create_task(self._skip_call(live, fc, stopped=stopped))
                 if self._gate in (None, "hold"):
                     self._gate, self._held = "mute", []
                 return
@@ -1665,6 +1862,59 @@ class LiveVoice(OnDemandMic):
         self._utt_id += 1
         self._utt_started = time.time()
         bus().new_user_turn()
+
+    def _partial(self, text: str) -> None:
+        """Only the user's current command can start work between transcript updates."""
+        from neo2.core.tools.routines import is_setup_request
+
+        if (self._checkin_listening or self._utt_id == self._checkin_utt or self._routine_claim is not None
+                or self._calls_this_turn or self._lane_tried_utt == self._utt_id or self._lane_owns()
+                or confirm.peek() is not None
+                or not settings().live_command_lane or is_setup_request(text)):
+            early().stop_stream()
+            return
+        early().partial(text)
+
+    def _desktop_ready(self, text: str) -> bool:
+        from neo2.core.agent import fastpath
+        from neo2.core.tools.routines import is_setup_request, match
+
+        return (
+            self._listening and settings().live_command_lane and settings().fast_paths
+            and not self._calls_this_turn and self._utt_id not in (self._stopped_utt, self._lane_tried_utt, self._checkin_utt)
+            and not self._checkin_turn and self._routine_claim is None and not self._closing
+            and not confirm.peek() and not fastpath.lens_takes_voice()
+            and not is_setup_request(text) and not match(text)
+        )
+
+    def _desktop_text(self, text: str) -> str:
+        from neo2.core.agent import command_text, grounding
+
+        if self._listening and self._utt_id != self._typed_utt and grounding.enabled():
+            return command_text.prepare(text)
+        return text
+
+    def _incomplete_address(self, text: str) -> bool:
+        from neo2.core.agent import command_text, grounding
+
+        return (self._listening and self._utt_id != self._typed_utt and grounding.enabled()
+                and command_text.incomplete_address(text))
+
+    def _finish_desktop_command(self, text: str) -> None:
+        if not self._desktop_ready(text):
+            return
+        from neo2.core.agent import command_text, grounding
+
+        if self._incomplete_address(text):
+            self._run_lane(text, None, question=command_text.ASK_ADDRESS)
+            return
+        text = self._desktop_text(text)
+        if grounding.request(text):
+            self._run_lane(text, None)
+            return
+        steps = _command_steps(text)
+        if steps and all(t in _DESKTOP for t, _ in steps):
+            self._run_lane(text, steps)
 
     def _maybe_command_lane(self, text: str, *, settled: bool, routine_ready: bool = False) -> None:
         """Run a recognized camera ask or a fully covered command once the sentence is finished."""
@@ -1714,6 +1964,20 @@ class LiveVoice(OnDemandMic):
             elif routine is not None:
                 steps = [("routine_run", {"routine_id": str(routine["id"])})]
             elif settings().live_command_lane:
+                from neo2.core.agent import command_text, grounding
+
+                if self._incomplete_address(text):
+                    if not settled and self._desktop_ready(text):
+                        self._run_lane(text, None, question=command_text.ASK_ADDRESS)
+                    return
+                if self._desktop_ready(text):
+                    desktop = self._desktop_text(text)
+                    if settled and desktop != text:
+                        return  # wait for committed words before converting a destination
+                    text = desktop
+                    if not settled and grounding.request(text):
+                        self._run_lane(text, None)
+                        return
                 steps = _command_steps(text, settled=settled)
             else:
                 return
@@ -1766,21 +2030,36 @@ class LiveVoice(OnDemandMic):
             if fastpath.camera(text, origin="user") is None:
                 retry_words.mark("other")
 
-    def _run_lane(self, text: str, steps: list[tuple[str, dict]]) -> None:
+    def _run_lane(self, text: str, steps: list[tuple[str, dict]] | None, *, question: str = "") -> None:
         """NEO does the current sentence itself: these steps, through the session's command path."""
         self._lane_tried_utt = self._utt_id
-        from neo2.core.agent.early import key as early_key
-
-        # The early actor must not run any of these again from the same transcript.
-        early()._ran_keys.update(early_key(t, a) for t, a in steps)
+        early().stop_stream()
         self._lane_utt, self._lane_at = self._utt_id, time.time()
         if self._gate in (None, "hold") and not (self._result_pending and self._result_speech):
             self._gate, self._held = "mute", []  # whatever the model was about to say about it
         if self._label is not None:
-            self._label["tools"].extend(t for t, _ in steps)  # Laya learns from what ran
+            self._label["tools"].extend(t for t, _ in steps or [])  # Laya learns from what ran
         key = f"lane:{self._utt_id}"
         lab = (self._label or {}).get("id", "")
-        self._tool_tasks[key] = asyncio.create_task(self._command_lane(text, steps, key, lab))
+        if (not question and (steps is None or (steps and steps[-1][0] == "type_text"))
+                and self._listening and self._utt_id != self._typed_utt
+                and self._local_commands is not None and self._local_commands.final_text):
+            from neo2.core.agent.command_text import disagreement
+
+            question = disagreement(text, self._local_commands.final_text)
+        if question:
+            # Claim the turn without running a tool. A later model call must
+            # not act on an incomplete address or disputed value.
+            asyncio.create_task(bus().say(question, final=True))
+            return
+        from neo2.core.agent.performance import speech_ended
+
+        endpoint = None
+        if (self._listening and self._utt_id != self._typed_utt and self._last_voice_at
+                and self._last_voice_at >= max(self._woke_at, self._last_turn_end)):
+            endpoint = time.monotonic() - max(0, time.time() - self._last_voice_at)
+        with speech_ended(endpoint):
+            self._tool_tasks[key] = asyncio.create_task(self._command_lane(text, steps, key, lab))
 
     def _defer_routine_setup(self) -> None:
         """Hold a spoken routine definition until its transcript has been quiet and complete."""
@@ -1884,7 +2163,7 @@ class LiveVoice(OnDemandMic):
     async def _routine_transcript_after_pause(self, utt: int, fallback: str) -> str:
         """The whole spoken routine definition that sentence `utt` began, once the user has been
         quiet for `_ROUTINE_SETUP_SETTLE_S` (or after `_ROUTINE_SETUP_MAX_S`), even if Live already
-        cleared it. Live ends a turn after 700 ms of silence, so "when I say I want to study, open
+        cleared it. Live ends a turn at a pause, so "when I say I want to study, open
         Notion … Safari … and YouTube" can come as three sentences: every sentence that starts while
         this waits joins the definition (_routine_part), in order."""
         claim = self._claim_routine(utt, fallback)
@@ -1913,8 +2192,11 @@ class LiveVoice(OnDemandMic):
         words a moment to arrive, then act only if the sentence is really over (and never on a
         typed payload that might still be growing)."""
         utt = self._utt_id
-        await asyncio.sleep(_SETTLE_S)
-        if self._utt_id == utt and time.time() - self._last_heard_at >= _SETTLE_S and self._utterance:
+        heard_at = self._last_heard_at
+        # Include silence already spent waiting for the first response packet.
+        if (remaining := heard_at + _SETTLE_S - time.time()) > 0:
+            await asyncio.sleep(remaining)
+        if self._utt_id == utt and self._last_heard_at == heard_at and self._utterance:
             self._maybe_command_lane(self._utterance, settled=True)
             if self._live is not None:
                 self._recall_for(self._live, self._utterance)
@@ -1922,15 +2204,25 @@ class LiveVoice(OnDemandMic):
     def _lane_owns(self, asked: str = "") -> bool:
         """Is the current sentence one NEO is doing itself? (By sentence number: saying the same
         command again is a new sentence, and it runs again.)"""
-        return self._lane_utt == self._utt_id and time.time() - self._lane_at < _LANE_S
+        return self._lane_utt == self._utt_id and (
+            f"lane:{self._utt_id}" in self._tool_tasks or time.time() - self._lane_at < _LANE_S
+        )
 
     async def _command_lane(self, text: str, steps, key: str, lab: str = "") -> None:
-        print(f"  ⚡ command lane: {len(steps)} step(s)")
+        print("  ⚡ active window" if steps is None else f"  ⚡ command lane: {len(steps)} step(s)")
         outcomes.call_started(lab)  # the steps NEO runs report to this sentence's episode
         try:
-            reply = await self._agent_session.command(text, steps)
+            if steps is None:
+                started = self._taint
+                reply = await self._agent_session.handle(
+                    text, origin="user", conversation=self._conversation(text), taint=list(started), source="voice"
+                )
+                self._count_read(reply, started)
+                self._journal_tools([step.tool for step in reply.result.steps] if reply.result else list(reply.tools))
+            else:
+                reply = await self._agent_session.command(text, steps)
+                self._journal_tools([t for t, _ in steps])
             why = ""
-            self._journal_tools([t for t, _ in steps])
         except asyncio.CancelledError:
             outcomes.cancelled()
             return  # the user said stop
@@ -1940,15 +2232,22 @@ class LiveVoice(OnDemandMic):
             self._tool_tasks.pop(key, None)
             outcomes.call_done(lab)
         self._last_activity = time.time()
+        if (reply and steps is None and reply.result and reply.decision
+                and reply.decision.source == "ui_intent" and reply.route == "agent"
+                and reply.result.stopped in {"done", "needs_user"} and not asks_something(text)):
+            # Session already displayed the answer or clarification. Don't have
+            # Live rephrase it or issue a fresh tool call for the same action.
+            return
         if reply is None or not reply.silent:
             # It failed (and the agent couldn't fix it) or it needs the user: that is worth hearing.
             await self.inform(reply.text if reply else f"That didn't work: {why}")
 
-    async def _skip_call(self, live, fc) -> None:
+    async def _skip_call(self, live, fc, *, stopped: bool = False) -> None:
+        why = "the user stopped this" if stopped else "NEO already did this itself"
         resp = gt.FunctionResponse(
             id=fc.id,
             name=fc.name,
-            response={"result": "(NEO already did this itself — don't call it again and say nothing)"},
+            response={"result": f"({why} — don't call it again and say nothing)"},
             scheduling=gt.FunctionResponseScheduling.SILENT,
         )
         try:
@@ -2053,10 +2352,12 @@ class LiveVoice(OnDemandMic):
         silent = False
         must_say = False  # the tool itself asked for its result to be said (ToolOutput.say)
         started = self._taint  # this question's: a new one gets a fresh list meanwhile
-        p = confirm.peek()
-        heard = answer_of(asked) if (p is not None and asked and self._utt_started > p.staged_at) else None
         unheard = False  # a "yes" to a card the user hasn't heard: its line is said now, whatever was said before
         try:
+            if fc.name == "agent_task" or (t and t.quiet):
+                await early().settled()  # an app still opening must finish before a claim or a keystroke
+            p = confirm.peek()
+            heard = answer_of(asked) if (p is not None and asked and self._utt_started > p.staged_at) else None
             if heard is True and _answers(fc.name, p) and not self._voiced(p):
                 # A "yes" to something — but NEO never read this question out. It only counts once
                 # the user has heard what they're agreeing to.

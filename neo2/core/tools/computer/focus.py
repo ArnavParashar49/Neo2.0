@@ -47,13 +47,19 @@ def _load():
     return _libs or None
 
 
-def front_window_id(pid: int) -> int:
-    """The app's frontmost normal window (layer 0) on screen, or 0."""
+def front_window_id(pid: int, *, frame: tuple[float, float, float, float] | None = None) -> int:
+    """Frontmost layer-zero window, optionally matching the focused AX window's bounds."""
     import Quartz as Q
 
     wins = Q.CGWindowListCopyWindowInfo(Q.kCGWindowListOptionOnScreenOnly | Q.kCGWindowListExcludeDesktopElements, Q.kCGNullWindowID) or []
     for w in wins:  # front-to-back order
         if int(w.get("kCGWindowOwnerPID", -1)) == pid and int(w.get("kCGWindowLayer", 1)) == 0:
+            if frame is not None:
+                # Chrome can put a tiny layer-zero helper in front of the real browser.
+                bounds = w.get("kCGWindowBounds") or {}
+                if any(abs(float(bounds.get(k, -1)) - n) > 2
+                       for k, n in zip(("X", "Y", "Width", "Height"), frame, strict=True)):
+                    continue
             return int(w.get("kCGWindowNumber", 0))
     return 0
 

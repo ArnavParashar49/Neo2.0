@@ -9,7 +9,7 @@ import re
 
 from neo2.core.agent import confirm, grants
 from neo2.core.agent.registry import ToolContext
-from neo2.core.config import decide_mode
+from neo2.core.config import decide_mode, settings
 from neo2.core.security import policy
 from neo2.core.tools.computer import apps, ax, gates, phrases, shell
 from neo2.core.tools.computer._catalog import _OBJ, _p, tool
@@ -66,14 +66,26 @@ async def apps_running(a: dict, c: ToolContext) -> str:
     idempotent=True,
 )
 async def open_app(a: dict, c: ToolContext):
+    from neo2.core.tools.computer import background
+
     target = str(a["target"]).strip()
     why = policy.open_risk(target)
     if not why and c.tainted() and ("://" in target or "." in target) and policy.url_carries_data(target):
         why = f"the link carries data, after reading {c.tainted()}"
+    hidden = c.extras.get(background.LAUNCH) == target
+    if hidden and why:
+        return "Error: I need a plain app name to start a background task."
     if why:
         gate = confirm.gated("open_app", a, f"open {target[:80]} — {why}", detail=target)
         if isinstance(gate, str):
             return gate
+    if hidden:
+        if gates._protected(target):
+            return gates._refuse_protected()
+        if await asyncio.to_thread(background.bind, target):
+            return f"{target} is already open."
+        code, _, _ = await apps._run(["open", "-g", "-a", target])
+        return f"Opened {target} in the background." if not code else f"Error: couldn't open {target}."
     m = decide_mode("open_app")
     if m == "on":
         from neo2.core.decide import run
@@ -208,6 +220,15 @@ def _named_browser(name: str):
     "name they said). Use this for any website - never assume a particular browser.",
     _p({"url": {"type": "string"}, "browser": {"type": "string"}}, ["url"]),
     category="web",
+    # A literal public hostname only. Never infer a search, credentials,
+    # query, port, custom protocol or a URL from the contents of a page.
+    fast_path=[(
+        r"^\s*(?:please\s+)?(?:go\s+to|navigate\s+to|visit)\s+"
+        r"(?P<url>(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}"
+        r"(?:/[a-z0-9_~-]+(?:\.[a-z0-9_~-]+)*)*/?)[.!]?\s*$",
+        {"url": "<url>"},
+        lambda _: settings()._realtime_preview,
+    )],
     quiet=True,
     idempotent=True,
 )

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 
+from neo2.core.agent import grounding
 from neo2.core.agent.registry import ToolContext, tool
 
 # The check both patterns share: "chess as white" of "play chess as white", or "as white" of "open
@@ -62,6 +63,8 @@ _VAGUE = {"it", "this", "that", "something", "anything", "some music", "music", 
 )
 async def play_music(a: dict, c: ToolContext) -> str:
     query = " ".join(str(a.get("query") or "").split()).strip(" .!?\"'")
+    if grounding.request("play " + query):
+        return "Error: this refers to visible content. Use the foreground window's controls."
     if not query or query.lower() in _VAGUE:
         return "Error: play what? (a song, artist or video name)"
     from neo2.core.decide import games, inventory

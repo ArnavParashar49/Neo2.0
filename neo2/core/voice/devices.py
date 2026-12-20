@@ -7,9 +7,12 @@ poll every second.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
+import os
 import struct
 import sys
+from contextlib import suppress
 
 _ca = None
 
@@ -47,19 +50,59 @@ def default_output() -> int | None:
     return _default("dOut")
 
 
-# AVAuthorizationStatus
+# AVAuthorizationStatus, plus a failed query
+UNKNOWN = -1
 NOT_DETERMINED, RESTRICTED, DENIED, AUTHORIZED = 0, 1, 2, 3
 
 
 def mic_status() -> int:
-    """macOS's answer to "may NEO use the microphone?" (AUTHORIZED when it can't tell)."""
+    """macOS's answer to "may NEO use the microphone?", without requesting access."""
     if sys.platform != "darwin":
         return AUTHORIZED
     try:
-        import objc
+        import AVFoundation as av
 
-        av: dict = {}
-        objc.loadBundle("AVFoundation", av, bundle_path="/System/Library/Frameworks/AVFoundation.framework")
-        return int(av["AVCaptureDevice"].authorizationStatusForMediaType_("soun"))  # AVMediaTypeAudio
+        return int(av.AVCaptureDevice.authorizationStatusForMediaType_(av.AVMediaTypeAudio))
     except Exception:  # noqa: BLE001
-        return AUTHORIZED
+        return UNKNOWN
+
+
+async def authorize_mic() -> None:
+    """Ask once in the app that will own the stream. PortAudio can open but get zeros
+    when macOS is still waiting for the app to ask for access to the microphone.
+    """
+    if sys.platform != "darwin" or not os.environ.get("NEO_LAUNCHED_BY_APP"):
+        return
+    status = mic_status()
+    if status == AUTHORIZED:
+        return
+    if status == UNKNOWN:
+        raise PermissionError("Cannot check microphone access. Check the app's AVFoundation installation.")
+    if status == NOT_DETERMINED:
+        import AVFoundation as av
+
+        from neo2.core import effects
+
+        effects.guard(effects.AUDIO, "request microphone access", via=av.AVCaptureDevice)
+        loop = asyncio.get_running_loop()
+        result = loop.create_future()
+
+        def complete(allowed: bool) -> None:
+            if not result.done():  # the voice may have stopped while the prompt was open
+                result.set_result(allowed)
+
+        def answered(allowed: bool) -> None:
+            with suppress(RuntimeError):  # AVFoundation can reply after shutdown
+                loop.call_soon_threadsafe(complete, bool(allowed))
+
+        print("[audio] waiting for macOS microphone permission")
+        av.AVCaptureDevice.requestAccessForMediaType_completionHandler_(av.AVMediaTypeAudio, answered)
+        try:
+            if await asyncio.wait_for(result, timeout=90):
+                print("[audio] microphone permission granted")
+                return
+        except TimeoutError as exc:
+            raise PermissionError("Waiting for microphone permission. Choose Allow in the macOS prompt.") from exc
+        if mic_status() == NOT_DETERMINED:
+            raise PermissionError("macOS blocked the microphone prompt. Check the app's audio input entitlement.")
+    raise PermissionError("Enable this app in System Settings → Privacy & Security → Microphone, then reopen it.")

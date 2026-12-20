@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from neo2.core import brainref, logger, runtime
+from neo2.core.agent import performance
 from neo2.core.config import BrainName, settings
 from neo2.core.providers import budget, catalog
 from neo2.core.providers.base import (
@@ -43,6 +44,7 @@ from neo2.core.providers.base import (
     NoEyes,
     NoTools,
     OutOfTime,
+    Overloaded,
     Provider,
     ProviderError,
     QuotaExhausted,
@@ -114,6 +116,10 @@ class BrainPool:
     def __init__(self, overrides: Mapping[Purpose, Sequence[Provider]] | None = None) -> None:
         self._made: dict[str, Provider] = {}
         self._failed: dict[str, float] = {}
+        # Short, process-local backoff shared by automatic Preview screen requests.
+        # Keep it out of explicit provider orders, other agents and chat.
+        self.screen_backoff: dict[str, float] = {}
+        self.agent_backoff: dict[str, float] = {}
         self.overrides: dict[str, list[Provider]] = {k: list(v) for k, v in (overrides or {}).items() if v}
 
     def cache(self) -> dict[str, Provider]:
@@ -406,6 +412,22 @@ class Chain:
         self.levels: list[str] = []  # the level of each step asked through this chain (the A/B's record)
         self._missing: list[tuple[str, ProviderError]] = []
         self._own_demoted: dict[str, float] = {}
+        self.step_timeouts: dict[str, float] = {}
+        self._slow_until: dict[str, float] = {}
+        self.preview_auto = False
+        self._healthy: dict[bool, str] = {}
+        # A client-side deadline is not provider-wide quota exhaustion. Limit
+        # its scope to this chain and input modality.
+        self._deadlines: dict[tuple[str, bool], float] = {}
+
+    def preview_screen_session(self):
+        """One session per planner-owned window. No sessions on chat or embedded chains."""
+        if (self.sticky or self._hosts_only() or not getattr(settings(), "_realtime_preview", False)
+                or settings().cloud_eyes == "off" or runtime.library_mode() or runtime.library_bound()):
+            return None
+        from neo2.core.providers.screen_session import ScreenSession
+
+        return ScreenSession()
 
     def _hosts_only(self) -> bool:
         """Only a host's own provider objects: no brain here is made from anyone's settings."""
@@ -628,6 +650,7 @@ class Chain:
         self.levels.append(lv)
         return lv
 
+    @performance.timed("model")
     async def _ask(
         self, p: Provider, messages: list[Message], system: str, tools: list[ToolSpec] | None, level: str,
         max_tokens: int,
@@ -657,23 +680,65 @@ class Chain:
         tools: list[ToolSpec] | None = None,
         effort: Any = "medium",
         max_tokens: int = 4096,
+        text_only: bool = False,
+        interactive: bool = False,
     ) -> Turn:
         level = self.level(messages, effort)
         failures: list[tuple[str, ProviderError]] = []
         providers = self._providers()
+        # Only the automatic Preview vision chain has step deadlines. Its
+        # planner can fall back from a compact control decision to a picture
+        # in the same turn. Don't send both to a known unavailable service.
+        automatic = bool((self.preview_auto or (self.step_timeouts and not self.sticky)) and not self.lead
+                         and getattr(settings(), "_realtime_preview", False)
+                         and not runtime.library_bound() and not runtime.library_mode())
         pixels = _needs_eyes(messages)
         if pixels:
             providers = self._for_pixels(providers, failures)
+        elif text_only:
+            # A fresh, labels-only request after the image providers were exhausted.
+            # No new providers, no retry of the failing vision service.
+            providers = [p for p in providers if not getattr(p, "supports_vision", False)]
+        elif interactive and self.step_timeouts and not self.lead:
+            # A small text-only control decision. Automatic vision backups can be
+            # expensive here. The user's primary, local-first and explicit orders stay put.
+            primary = settings().brain
+            quick = settings().fast_brain
+            if quick and providers and not getattr(providers[0], "on_device", False):
+                now = _time.time()
+                demoted = self._demotions() if self.sticky else self._slow_until
+                providers.sort(key=lambda p: (
+                    _cooling(p) > now or demoted.get(p.name, 0.0) > now,
+                    0 if p.name == primary else 1 if p.name == quick else 2,
+                ))
+        if automatic and self.preview_auto and providers and not getattr(providers[0], "on_device", False):
+            # Keep a working connection for this task. A fresh task probes
+            # the configured order again once any service cooldown has passed.
+            warm = self._healthy.get(pixels)
+            if warm:
+                providers.sort(key=lambda p: p.name != warm)
         seeing = [p.name for p in providers if getattr(p, "supports_vision", False)] if pixels else []
         photo = pixels and _photo_only(messages)
 
         def no_brain() -> ProviderError:
             return self._no_brain(failures, pixels=pixels, seeing=seeing, photo=photo)
 
-        for p in providers:
+        for i, p in enumerate(providers):
             if (late := _too_late(p)) is not None:
                 failures.append((p.name, late))
                 continue
+            if automatic:
+                now = _time.time()
+                until = _cooling(p)
+                if until > now:
+                    failures.append((p.name, _cooling_error(p, until)))
+                    continue
+                if (retry := self._slow_until.get(p.name, 0.0) - now) > 0:
+                    failures.append((p.name, Overloaded(f"{p.name}: temporarily unavailable", retry_after=retry)))
+                    continue
+                if (retry := self._deadlines.get((p.name, pixels), 0.0) - now) > 0:
+                    failures.append((p.name, Overloaded("Recent client timeout", retry_after=retry)))
+                    continue
             if tools and getattr(p, "supports_tools", True) is False and not any(p is n for n in self.names):
                 # (an endpoint saved with Tools off: a step with tools would come back as text that
                 # only says it acted — the next brain takes it; it isn't demoted for chat turns. A
@@ -681,15 +746,52 @@ class Chain:
                 failures.append((p.name, NoTools(f"{p.name}: it can't call tools")))
                 continue
             try:
-                turn = _seen_by(await self._ask(p, messages, system, tools, level, max_tokens), p)
+                limit = self.step_timeouts.get(p.name)
+                if interactive and self.step_timeouts and not pixels and not getattr(p, "on_device", False):
+                    # A cold first response can include a model negotiation and key
+                    # rotation. Let a healthy fallback finish instead of restarting it.
+                    limit = 8.0 if p.name == "gemini_lite" else 4.0
+                # Preview's automatic vision fallbacks on a short, low-effort turn.
+                # Never shorten an explicit provider choice.
+                if limit and level in {"low", "minimal"} and pixels and not interactive:
+                    limit = min(limit, 5.0 if p.name == "gemini_lite" else 3.0)
+                left = budget.left()
+                if (limit and (automatic or i + 1 < len(providers))
+                        and ((automatic and left is None) or (left is not None and left > limit))):
+                    # Bound only an automatic fallback, and only before a tool
+                    # result exists. Never retry an action or reset the task budget.
+                    try:
+                        async with asyncio.timeout(limit):
+                            answer = await self._ask(p, messages, system, tools, level, max_tokens)
+                    except TimeoutError:
+                        failure = Overloaded(f"{p.name}: screen step exceeded {limit:g}s")
+                        if not automatic:
+                            raise failure from None
+                        self._deadlines[p.name, pixels] = _time.time() + 2
+                        await self._failed(p, failure, failures)
+                        continue
+                else:
+                    answer = await self._ask(p, messages, system, tools, level, max_tokens)
+                turn = _seen_by(answer, p)
+                if interactive or automatic:
+                    self._slow_until.pop(p.name, None)
+                    self._deadlines.pop((p.name, pixels), None)
+                if automatic and self.preview_auto:
+                    self._healthy[pixels] = p.name
                 self._answered(p)
                 return turn
             except TooSlow as e:  # the run's time is up: no other brain could answer in none
                 failures.append((p.name, e))
                 raise no_brain() from None
             except ProviderError as e:
+                if automatic and e.kind in {"busy", "rate", "offline", "key", "quota"}:
+                    delay = getattr(e, "retry_after", None)
+                    floor = {"quota": 60, "key": _KEY_REFUSED_S, "offline": 15}.get(e.kind, .4)
+                    self._slow_until[p.name] = _time.time() + (max(floor, float(delay)) if delay is not None else max(floor, 20))
+                elif interactive and not automatic:
+                    self._slow_until[p.name] = _time.time() + 25
                 await self._failed(p, e, failures)
-        if (wait := self._short_wait(failures)) is not None:
+        if not interactive and not automatic and (wait := self._short_wait(failures)) is not None:
             # Every brain is out, but one only for seconds (Groq's per-minute budget): a long
             # task is worth that pause rather than ending here — unless it would end past the
             # run's time (then the run stops now, and says why).
@@ -911,6 +1013,9 @@ def brain(purpose: Purpose = "agent", *, effort: Effort | None = None) -> Chain:
     lead = [look] if look and brainref.parse(look).valid else []
     backups = _backups(s)
     more = backups or []
+    auto = (getattr(s, "_realtime_preview", False) and not lead and backups is None
+            and not runtime.library_mode() and not runtime.library_bound()
+            and not _on_this_mac(s.brain) and s.cloud_eyes != "off")
     if purpose == "fast":
         order: list[str | None] = [s.fast_brain, s.brain, *more, s.offline_brain]
     elif purpose == "vision":
@@ -926,9 +1031,22 @@ def brain(purpose: Purpose = "agent", *, effort: Effort | None = None) -> Chain:
         ]
         order = vision + [n for n in (s.brain, s.fast_brain, *more, s.offline_brain) if n not in vision]
         # (Cerebras: its text brain ahead of Groq; its seeing one after the seeing brains, when enabled)
-        return Chain(
-            _dedupe(with_cerebras(_dedupe(order), purpose, s)), sticky=False, eyes=eyes, effort=effort, lead=lead
-        )
+        names = _dedupe(with_cerebras(_dedupe(order), purpose, s))
+        chain = Chain(names, sticky=False, eyes=eyes, effort=effort, lead=lead)
+        if auto:
+            chain.preview_auto = True
+            chain._slow_until = pool().screen_backoff
+        # The configured light model can take screen steps, including large tool
+        # schemas that cannot fit Groq Vision's per-minute budget. Move only the
+        # automatic fallbacks. Explicit Eyes, primary and backup choices win.
+        if (getattr(s, "_realtime_preview", False) and not lead and backups is None
+                and s.light_brain == "gemini_lite" and s.brain not in {"gemini", "gemini_lite"}
+                and "gemini_lite" in eyes and "gemini_lite" in names and "gemini" in names):
+            chain.names.remove("gemini_lite")
+            chain.names.insert(chain.names.index("gemini"), "gemini_lite")
+            chain.step_timeouts = {"gemini_lite": 8.0, "gemini": 8.0}
+            chain._slow_until = pool().screen_backoff
+        return chain
     elif purpose == "offline":
         return Chain(_dedupe([s.offline_brain]), effort=effort)  # (no cloud eyes: offline means here)
     elif purpose == "light":
@@ -936,7 +1054,16 @@ def brain(purpose: Purpose = "agent", *, effort: Effort | None = None) -> Chain:
         order = [getattr(s, "light_brain", "gemini_lite") or s.fast_brain, s.fast_brain, s.brain, *more, s.offline_brain]
     else:
         order = [s.brain, *([s.fast_brain] if backups is None else backups), s.offline_brain]
-    return Chain(_dedupe(with_cerebras(_dedupe(order), purpose, s)), eyes=eyes, effort=effort, lead=lead)
+    # The user's configured lightweight brain is already approved for
+    # command interpretation. Use it as an automatic backup for typed
+    # agent tasks when both text services are exhausted.
+    if auto and purpose == "agent" and s.light_brain and not _eyes_only(s.light_brain):
+        order = [*order, s.light_brain]
+    chain = Chain(_dedupe(with_cerebras(_dedupe(order), purpose, s)), eyes=eyes, effort=effort, lead=lead)
+    if auto and purpose == "agent":
+        chain.preview_auto = True
+        chain._slow_until = pool().agent_backoff
+    return chain
 
 
 def camera_order(s: Any = None) -> list[str]:
@@ -1015,6 +1142,9 @@ def forget(provider: str | None = None, *, keys: bool = True) -> list[str]:
         _cache.pop(k, None)
     for k in [k for k in list(_demoted) if mine(k)]:
         _demoted.pop(k, None)
+    for backoff in (_app_pool.screen_backoff, _app_pool.agent_backoff):
+        for k in [k for k in list(backoff) if mine(k)]:
+            backoff.pop(k, None)
     for key in [k for k in list(_said_unavailable) if mine(k[0])]:
         _said_unavailable.discard(key)
     if provider in (None, "cerebras"):

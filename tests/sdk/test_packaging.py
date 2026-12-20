@@ -1,10 +1,11 @@
 """The distribution: a small core, extras for everything else, NEO.app's `app` extra exactly the
 dependency list it always had, the licence and links as the owner set them, and the MCP console
-script and the typing marker shipped."""
+script, typing marker and local whiteboard shipped."""
 
 from __future__ import annotations
 
 import re
+import runpy
 import tomllib
 from pathlib import Path
 
@@ -71,6 +72,8 @@ CAMERA_ADDED = {
 # And naming songs (2026-09-29: "what song is this?"): Shazam's fingerprint and request (the user's
 # choice: shazamio, which pins shazamio-core; its small dependencies are in requirements.lock).
 SONG_ADDED = {"shazamio==0.8.1"}
+# Local drawing uses Rich for symbol names and SciPy for image contours.
+DRAWING_ADDED = {"rich", "scipy"}
 HEAVY = ("torch", "laya", "mlx", "pyobjc", "playwright", "sentence-transformers", "google-genai", "openai", "anthropic")
 
 
@@ -94,8 +97,9 @@ def _name(req: str) -> str:
 
 
 def test_neo_app_gets_exactly_the_dependencies_it_always_had():
-    assert set(PROJECT["dependencies"]) | _flat("app") == APP_BEFORE | APP_ADDED | CAMERA_ADDED | SONG_ADDED
-    assert set(EXTRAS["mac"]) >= APP_ADDED  # macOS frameworks: the mac extra, the camera's its own
+    expected = APP_BEFORE | APP_ADDED | CAMERA_ADDED | SONG_ADDED | DRAWING_ADDED
+    assert set(PROJECT["dependencies"]) | _flat("app") == expected
+    assert set(EXTRAS["mac"]) >= APP_ADDED | DRAWING_ADDED
     assert set(EXTRAS["vision"]) >= CAMERA_ADDED
     assert EXTRAS["music"] == sorted(SONG_ADDED)
 
@@ -144,7 +148,7 @@ def test_python_version():
     assert PROJECT["requires-python"] == ">=3.12,<3.13"
 
 
-def test_console_scripts_and_typing_marker():
+def test_console_scripts_and_package_data():
     import neo2
     import neo2.mcp
 
@@ -152,7 +156,12 @@ def test_console_scripts_and_typing_marker():
     assert callable(neo2.mcp.main)
     # One marker for the whole package, neo2.core too (neo2 re-exports ToolContext, SAFETY_RULES…).
     assert (ROOT / "neo2" / "py.typed").is_file()
-    assert PYPROJECT["tool"]["setuptools"]["package-data"] == {"neo2": ["py.typed"]}
+    board = ROOT / "neo2" / "core" / "agent" / "whiteboard.html"
+    assert board.is_file() and board.stat().st_size > 0
+    assert PYPROJECT["tool"]["setuptools"]["package-data"] == {
+        "neo2": ["py.typed"],
+        "neo2.core.agent": ["whiteboard.html"],
+    }
     assert neo2.__version__ == PROJECT["version"]
 
 
@@ -174,22 +183,71 @@ def test_the_distribution_is_neo2_and_ships_no_top_level_neo():
 
 
 def test_the_installers_ship_no_stale_build_and_pin_no_local_path():
-    """setuptools builds in the checkout and ships everything under build/lib, so a build/ left by an
-    earlier in-tree build (one from before 2.1 holds the old top-level neo package) must go before
-    NEO.app's runtime is installed from the checkout. And requirements.lock never pins NEO itself, in
-    any form `uv pip freeze` writes it: an absolute file:// path would break the installer elsewhere."""
-    lines = [ln.strip() for ln in (ROOT / "scripts" / "install-app.sh").read_text().splitlines()]
-    lines = [ln for ln in lines if ln and not ln.startswith("#")]
-    installs = [i for i, ln in enumerate(lines) if "--reinstall \"$ROOT\"" in ln]
-    assert len(installs) == 2
-    for i in installs:
-        assert lines[i - 1] == 'rm -rf "$ROOT/build"' and lines[i + 1] == 'rm -rf "$ROOT/build"', lines[i - 1 : i + 2]
+    """Build from a clean copy outside the checkout's build/lib. A local file:// pin in
+    requirements.lock would also break the installer on another Mac."""
+    installer = (ROOT / "scripts" / "install-app.sh").read_text()
+    build = (ROOT / "scripts" / "check-release.sh").read_text()
+    assert installer.index("scripts/check-release.sh") < installer.index("launchctl bootout")
+    assert installer.index("scripts/verify-app.sh") < installer.index("launchctl bootout")
+    assert 'rm -rf "$ROOT/build"' not in installer
+    assert '"$root/neo2" "$work/src/"' in build
+    assert 'uv build --quiet --wheel --out-dir "$work/wheel" "$work/src"' in build
+    assert "--relocatable" in build and "--locked" in build and "npm ci" in build
     pattern = re.search(r'grep -v -E "([^"]+)"', (ROOT / "scripts" / "lock-deps.sh").read_text())[1]
     dropped = re.compile(pattern)
     ours = ["-e file:///Users/a/NEO", "neo2 @ file:///Users/a/NEO", "neo2==2.1.0", "neo @ file:///Users/a/NEO",
             "neo==2.0.0", "pytest==8.4.1", "pytest-asyncio==1.1.0", "ruff==0.12.0", "mypy==1.17.0"]  # fmt: skip
     theirs = ["httpx==0.28.1", "neon==1.0", "neo4j==5.28.1", "laya==0.3.2", "google-genai==2.20.0"]
     assert [x for x in ours if not dropped.match(x)] == [] and [x for x in theirs if dropped.match(x)] == []
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("failed_swap", [False, True])
+def test_source_install_replaces_only_its_artifacts(tmp_path, monkeypatch, existing, failed_swap):
+    install = runpy.run_path(str(ROOT / "scripts" / "install_stage.py"))["install"]
+    runtime = tmp_path / "Application Support" / "NEO"
+    stage = runtime / ".install" / "next"
+    target = tmp_path / "Applications" / "NEO.app"
+    app_stage = target.parent / ".install"
+    pairs = [
+        (stage / ".venv/bin/python", runtime / ".venv/bin/python"),
+        (stage / "ui/index.html", runtime / "ui/index.html"),
+        (app_stage / "NEO.app/Contents/MacOS/neo-ui", target / "Contents/MacOS/neo-ui"),
+    ]
+    for src, dest in pairs:
+        src.parent.mkdir(parents=True)
+        src.write_text("new")
+        if existing:
+            dest.parent.mkdir(parents=True)
+            dest.write_text("old")
+    (runtime / "untouched").write_text("user data")
+    args = stage, app_stage, runtime, target
+    if failed_swap:
+        rename = Path.rename
+
+        def fail_install(src, dest):
+            if src == app_stage / "NEO.app" and dest == target:
+                raise PermissionError("cannot move app")
+            return rename(src, dest)
+
+        monkeypatch.setattr(Path, "rename", fail_install)
+        with pytest.raises(PermissionError, match="cannot move app"):
+            install(*args)
+    else:
+        install(*args)
+
+    for src, dest in pairs:
+        if failed_swap:
+            assert src.read_text() == "new"
+            if existing:
+                assert dest.read_text() == "old"
+            else:
+                assert not dest.exists()
+        else:
+            assert not src.exists()
+            assert dest.read_text() == "new"
+    assert (runtime / "untouched").read_text() == "user data"
+
 
 def test_model_field_defaults_are_keywords():
     """Type checkers read a pydantic model's field defaults through dataclass_transform, which

@@ -126,6 +126,7 @@ class Watch:
         self.foreign: list[str] = []
         self._down: dict | None = None  # a button NEO pressed and hasn't let go of yet
         self._keys: set[int] = set()  # keys NEO pressed and hasn't let go of yet
+        self._direct_keys: set[int] = set()
         self._last: tuple[float, float] | None = None  # where NEO last put the pointer
         self._tap: Any = None
         self._ours_seen = 0
@@ -355,10 +356,18 @@ class Watch:
             if kind is None:
                 self._refuse(f"an event of a kind the test doesn't send ({typ})")
             elif typ in self._mouse:
+                to = int(Q.CGEventGetIntegerValueField(ev, Q.kCGEventTargetUnixProcessID))
+                if to and to != self.test_pid:
+                    self._refuse("a pointer event was addressed to another app")
                 x, y = self._where(kind, ev)
                 if self.mode == "pointer":
                     self._pointer_still()
-                if self._down is not None and kind in _GESTURE_REST:
+                if to:
+                    # Directed events can reach an occluded test window. _where
+                    # checked the exact receiver and converted its local point.
+                    if not self._inside(x, y) or not self._still_there(x, y):
+                        self._refuse("a directed pointer event would leave the test window")
+                elif self._down is not None and kind in _GESTURE_REST:
                     if not self._inside(x, y):  # a drag that would leave the test window
                         self._refuse(f"a drag to ({x:.0f}, {y:.0f}) would have left the test window")
                     if not self._still_there(x, y):  # its app died mid-drag: the app below would get the rest
@@ -391,9 +400,19 @@ class Watch:
         return False
 
     def _where(self, kind: str, ev: Any) -> tuple[float, float]:
-        if kind == "scroll":
-            return self.mac.pointer()  # a scroll goes where the pointer is
+        direct = Q.CGEventGetIntegerValueField(ev, Q.kCGEventTargetUnixProcessID)
+        if kind == "scroll" and not direct:
+            return self.mac.pointer()  # a global wheel follows the physical mouse
         loc = Q.CGEventGetLocation(ev)
+        if direct:
+            # A wheel event has a window number but no mouse-down fields.
+            from AppKit import NSEvent
+
+            number = int(NSEvent.eventWithCGEvent_(ev).windowNumber())
+            if number not in self.windows:
+                self._refuse("the private cursor targeted an unverified window")
+            left, top, *_ = self.windows[number]
+            return left + float(loc.x), top + float(loc.y)
         return float(loc.x), float(loc.y)
 
     # ---- where an event would go -----------------------------------------------------------
@@ -423,7 +442,14 @@ class Watch:
         return ""
 
     def _top_window(self, x: float, y: float) -> dict | None:
+        # A full-screen overlay can be listed above the test but ignore clicks.
+        # Match the actual mouse-down window to the live list, then elsewhere()
+        # still requires the test's window number, owning PID and Accessibility hit.
+        hit = getattr(self.mac, "click_window_at", None)
+        number = hit(x, y) if hit is not None else None
         for w in self.mac.windows():  # front to back
+            if number is not None and (not number or w["number"] != number):
+                continue
             if w["alpha"] > 0.01 and w["bounds"][2] > 0 and contains(w["bounds"], x, y):
                 return w
         return None
@@ -474,19 +500,27 @@ class Watch:
                 d, self._down = self._down, None
                 ev = Q.CGEventCreateMouseEvent(None, up[d["kind"]], tuple(d["at"]), button[d["kind"]])
                 Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, self.tag)
-                self.mac.post(ev)
+                if d.get("window"):
+                    self.mac.release_direct(self.test_pid, ev, d["window"], self.windows[d["window"]])
+                else:
+                    self.mac.post(ev)
                 self.sent.append({"kind": _DOWN_UP[d["kind"]], "at": d["at"], "release": True})
             for code in sorted(self._keys):
                 ev = Q.CGEventCreateKeyboardEvent(None, code, False)
                 Q.CGEventSetIntegerValueField(ev, Q.kCGEventSourceUserData, self.tag)
-                self.mac.post(ev)
+                if code in self._direct_keys:
+                    self.mac.release_direct(self.test_pid, ev)
+                else:
+                    self.mac.post(ev)
                 self.sent.append({"kind": "key_up", "code": code, "release": True})
             self._keys.clear()
+            self._direct_keys.clear()
 
     # ---- what NEO sent ---------------------------------------------------------------------
     def _record(self, kind: str, typ: int, ev: Any, x: float, y: float) -> None:
         entry: dict[str, Any] = {"kind": kind}
         if typ in self._mouse:
+            direct = bool(Q.CGEventGetIntegerValueField(ev, Q.kCGEventTargetUnixProcessID))
             entry["at"] = [round(x, 1), round(y, 1)]
             if kind in _DOWN_UP or kind in ("up", "rup", "oup"):
                 entry["clicks"] = int(Q.CGEventGetIntegerValueField(ev, Q.kCGMouseEventClickState))
@@ -494,11 +528,15 @@ class Watch:
                 entry["dy"] = int(Q.CGEventGetIntegerValueField(ev, Q.kCGScrollWheelEventDeltaAxis1))
             if kind in _DOWN_UP:
                 self._down = {"kind": kind, "at": entry["at"]}
+                if direct:
+                    from AppKit import NSEvent
+
+                    self._down["window"] = int(NSEvent.eventWithCGEvent_(ev).windowNumber())
             elif kind in ("up", "rup", "oup"):
                 self._down = None
             elif self._down is not None and kind in _GESTURE_REST:
                 self._down["at"] = entry["at"]  # a release lets go where the drag is now
-            if kind != "scroll":
+            if kind != "scroll" and not direct:
                 self._last = (x, y)
         else:
             code = int(Q.CGEventGetIntegerValueField(ev, Q.kCGKeyboardEventKeycode))
@@ -509,8 +547,11 @@ class Watch:
                 entry["text"] = text
             if kind == "key_down":
                 self._keys.add(code)
+                if Q.CGEventGetIntegerValueField(ev, Q.kCGEventTargetUnixProcessID):
+                    self._direct_keys.add(code)
             elif kind == "key_up":
                 self._keys.discard(code)
+                self._direct_keys.discard(code)
         self.sent.append(entry)
 
 

@@ -8,35 +8,60 @@ import type { SetupNeeded } from "./keys/types";
 
 const OPENING_GIVE_UP_MS = 6000; // an older core never answers open_keys: the button comes back
 
-/** `tail`: under the chat's last lines (a chat already under way), rather than as the empty chat. */
-export function Onboarding({ send, openKeys, setup, tail = false }: {
-  tail?: boolean;
+/** All three entry points share one request. A second click cannot race the first
+ *  one, and two identical failures still get separate feedback timers. */
+export function useOpenKeys({ send, openKeys, connected }: {
   send: (cmd: Record<string, unknown>) => boolean;
   openKeys: OpenKeysResult | null;
+  connected: boolean;
+}) {
+  const [notice, setNotice] = useState<{ phase: CardState }>({ phase: "idle" });
+  const asked = useRef<number | null>(null);
+  const request = () => {
+    if (asked.current !== null) return false;
+    asked.current = Date.now();
+    const sent = send({ cmd: "open_keys" });
+    if (!sent) asked.current = null;
+    setNotice({ phase: sent ? "opening" : "offline" });
+    return sent;
+  };
+  useEffect(() => {
+    if (asked.current === null) return;
+    if (connected && (!openKeys || openKeys.at < asked.current)) return;
+    asked.current = null;
+    setNotice({ phase: connected ? afterOpenKeys(openKeys) : "offline" });
+  }, [openKeys, connected]);
+  useEffect(() => {
+    if (notice.phase === "idle") return;
+    const t = window.setTimeout(() => {
+      if (notice.phase === "opening") {
+        if (asked.current === null) return;
+        asked.current = null;
+        setNotice({ phase: "timeout" });
+      } else setNotice({ phase: "idle" });
+    }, notice.phase === "opening" ? OPENING_GIVE_UP_MS : 8000);
+    return () => clearTimeout(t);
+  }, [notice]);
+  return { request, phase: notice.phase };
+}
+
+/** `tail`: under the chat's last lines (a chat already under way), rather than as the empty chat. */
+export function Onboarding({ setUp, phase, setup, tail = false }: {
+  tail?: boolean;
+  setUp: () => void;
+  phase: CardState;
   setup: SetupNeeded | null;
 }) {
-  const [state, setState] = useState<CardState>(() => afterSetupNeeded(setup));
-  const asked = useRef(0);
-
-  // The core's answer to this card's own ask (not one from before it).
-  useEffect(() => {
-    if (openKeys && asked.current && openKeys.at >= asked.current) setState(afterOpenKeys(openKeys));
-  }, [openKeys]);
+  const [initial, setInitial] = useState<CardState>(() => afterSetupNeeded(setup));
   // A request that needed a model: the core opened the window itself, or there's no NEO.app.
   useEffect(() => {
     const s = afterSetupNeeded(setup);
-    if (s !== "idle") setState(s);
-  }, [setup]);
-  useEffect(() => {
-    if (state !== "opening" && state !== "busy" && state !== "opened") return;
-    const t = window.setTimeout(() => setState((s) => (s === "terminal" ? s : "idle")), state === "opening" ? OPENING_GIVE_UP_MS : 8000);
+    setInitial(s);
+    if (s !== "opened") return;
+    const t = window.setTimeout(() => setInitial("idle"), 8000);
     return () => clearTimeout(t);
-  }, [state]);
-
-  const setUp = () => {
-    asked.current = Date.now();
-    if (send({ cmd: "open_keys" })) setState("opening");
-  };
+  }, [setup]);
+  const state = phase === "idle" ? initial : phase;
   const getKey = () => {
     if (hasShell) void openExternal(GEMINI_KEY_URL).catch(() => {});
     else window.open(GEMINI_KEY_URL, "_blank", "noopener");

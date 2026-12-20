@@ -64,6 +64,8 @@ def main() -> int:
     core = importlib.util.find_spec("neo2.core")
     if core is None or not Path(core.origin or "").resolve().is_relative_to(Path(sys.prefix).resolve()):
         problems.append(f"neo2.core isn't in this venv's neo2: {core and core.origin}")
+    if not (Path(neo2.__file__).parent / "core/agent/whiteboard.html").is_file():
+        problems.append("the wheel is missing neo2/core/agent/whiteboard.html")
     if installed("neo"):
         problems.append("a top-level `neo` is installed: the wheel must not ship the checkout's shim")
 

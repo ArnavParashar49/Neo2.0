@@ -62,6 +62,37 @@ def test_fast_path_matches_volume_and_open():
     assert _match_fast_path("please write me a poem") is None
 
 
+@pytest.mark.parametrize(("text", "direct"), [
+    ("Open books.example.net and click the Archive link.", True),
+    ("Open Reading Room and switch to the Novels tab.", True),
+    ("In Paper, type beautiful gardens!", True),
+    ("Open Reading Room and click the most popular book on this page.", False),
+])
+@pytest.mark.parametrize("source", ["typed", "voice"])
+def test_preview_classifies_only_unresolved_commands(monkeypatch, text, direct, source):
+    from neo2.core.config import settings
+
+    settings().activate_preview()
+    monkeypatch.setattr(settings(), "prefetch_look", True)
+    reflex = FakeReflex("agent_task")
+    session = Session(reflex=reflex)
+    calls = []
+
+    async def decide(words):
+        calls.append(words)
+        return reflex.d
+
+    async def run(words, decision, images, job):
+        assert words == text and decision.needs_screen
+        return sess_mod.Reply("verified", "agent", decision, job=job)
+
+    monkeypatch.setattr(reflex, "decide", decide)
+    monkeypatch.setattr(session, "_agent", run)
+    result = asyncio.run(session.handle(text, from_user=source == "typed", origin="user", source=source))
+    assert result.text == "verified"
+    assert calls == ([] if direct else [text])
+
+
 def test_chat_route_streams(monkeypatch):
     chain = FakeChain()
     monkeypatch.setattr(sess_mod, "brain", lambda purpose="agent": chain)

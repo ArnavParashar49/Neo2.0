@@ -576,18 +576,24 @@ async def _type_field(r: _Run) -> Check:
     eid = r.ids.get("field")
     if not eid:
         return c.skip("ax_tree gave no id for the text field")
-    await r.tool("click", id=eid)  # the caret goes into the field
+    focus = await r.tool("click", id=eid)  # the caret goes into the field
+    if not focus.ok:
+        c.said = focus.text
+        return c.fail("the field could not be focused, so no text was sent")
     await asyncio.sleep(0.15)
     if r.rep:  # (a repetition: what the first run typed is selected, and typed over)
         await r.tool("hotkey", keys="cmd+a")
     n = len(r.watch.sent)
+    mark = r.mark()
     out = await r.tool("type_text", text=L.TYPE_TEXT)
-    c.said = out.text
+    c.said = out.text if out.ok else f"Error: {out.text}"
     c.sent = f"type_text {L.TYPE_TEXT!r}" + (f" as {_chunks(r.watch.sent[n:])}" if _chunks(r.watch.sent[n:]) else "")
     if await r.wait_state(lambda s: s.get("field") == L.TYPE_TEXT):
         return c.ok("the field reads exactly what was typed")
     got = str(r.state().get("field", ""))
-    return c.fail(f"the field reads {got!r} ({_diff(L.TYPE_TEXT, got)})", "text comes out different from what NEO meant to type")
+    keys = len(r.since(mark, "raw_key_down"))
+    return c.fail(f"the field reads {got!r} ({_diff(L.TYPE_TEXT, got)}), {keys} key-downs arrived",
+                  "text comes out different from what NEO meant to type")
 
 
 async def _hotkey_return(r: _Run) -> Check:
@@ -790,7 +796,8 @@ async def _shot(r: _Run, c: Check, region: tuple[int, int, int, int] | None) -> 
 
     if not r.can_capture:
         return c.skip("Screen Recording is off for NEO")
-    args = dict(zip(("x", "y", "w", "h"), region, strict=True)) if region else {}
+    # An unqualified screenshot defaults to the working window, not the main display.
+    args = dict(zip(("x", "y", "w", "h"), region, strict=True)) if region else {"display": 1}
     out = await r.tool("screenshot", **args)
     c.said = out.text
     if not out.ok or not out.images:
@@ -1124,6 +1131,8 @@ async def _zoom_tiny(r: _Run) -> Check:
     if not out.ok or not out.images or sid is None:
         return c.fail(f"no zoomed picture: {_one_line(out.text)}")
     found = find_square(out.images[0].data, L.TINY_RGB)
+    if found is None and r.ready.get("tiny_rgb"):
+        found = find_square(out.images[0].data, tuple(r.ready["tiny_rgb"]))
     if found is None:
         return c.fail("the 12-pt button isn't in the zoomed picture")
     m = r.mark()
@@ -1487,7 +1496,9 @@ async def run(
         r.can_capture = bool(await asyncio.to_thread(_can_capture, mac))
         front_armed = await asyncio.to_thread(mac.front)
         try:
-            mode = await asyncio.to_thread(watch.arm, r.cell(6, 1))
+            # Preview addresses its calibration move to this same verified child.
+            with computer.allow_test_window(child.pid):
+                mode = await asyncio.to_thread(watch.arm, r.cell(6, 1))
         except Stop as e:
             report.refused = str(e)
             return report
@@ -1599,7 +1610,9 @@ async def _clean_up(
             else:
                 ok = await asyncio.to_thread(mac.activate, pid)
                 report.info["in front after"] = name if ok else f"couldn't bring {name} back"
-    if watch is None or not watch.sent or took_over or elsewhere or not pointer0:
+    from neo2.core.tools.computer import cursor
+
+    if cursor.enabled() or watch is None or not watch.sent or took_over or elsewhere or not pointer0:
         return
     with contextlib.suppress(Exception):
         if not await asyncio.to_thread(watch.took_over):  # a last look: still where NEO left it

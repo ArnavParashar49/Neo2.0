@@ -154,6 +154,8 @@ def test_new_files_in_the_users_folders_need_no_ok_but_everything_risky_does(hom
     (home / "Desktop/old.txt").write_text("x")
     assert "overwritten" in policy.write_risk(home / "Desktop/old.txt")
     assert "hidden" in policy.write_risk(home / ".zshrc")
+    (home / ".zshrc").write_text("existing setting")
+    assert not policy.shell_is_read_only("touch .zshrc", cwd=home)
     assert "run" in policy.write_risk(home / "Library/LaunchAgents/x.plist")
     assert "run" in policy.write_risk(home / "Desktop/go.command")
     assert "secrets" in policy.write_risk(home / ".ssh/authorized_keys")

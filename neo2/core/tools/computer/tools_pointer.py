@@ -153,7 +153,9 @@ async def screenshot(a: dict, c: ToolContext) -> ToolOutput:
     shot = None
     board_note = ""
     if cap.clickable:
-        shot = pointer.remember(cap.x0, cap.y0, cap.ppp, cap.w, cap.h, covered=getattr(cap, "covered", ()))
+        shot = pointer.remember(
+            cap.x0, cap.y0, cap.ppp, cap.w, cap.h, covered=getattr(cap, "covered", ()), window_id=getattr(cap, "window_id", 0)
+        )
         if not zoom:
             board_note = await asyncio.to_thread(_board_note, cap, shot, collected, blind, region)
     if blind:

@@ -708,6 +708,31 @@ def _main_scale() -> float:
         return 2.0
 
 
+def _capture_overlay(w, rect: Rect, window_id: int, bounds) -> bool:
+    """An empty, display-sized macOS Screenshot overlay can outlive the capture.
+
+    Do not treat an ordinary panel, a screenshot toolbar, or another process
+    named Screenshot as transparent. Require the system app and a mouse hit
+    on the pictured window through the overlay.
+    """
+    if w.get("kCGWindowLayer") != 24 or not bounds or w.get("kCGWindowName"):
+        return False
+    try:
+        from AppKit import NSRunningApplication
+
+        from neo2.core.tools.computer import ax
+
+        app = NSRunningApplication.runningApplicationWithProcessIdentifier_(int(w["kCGWindowOwnerPID"]))
+        if not app or app.bundleURL().path() != "/System/Library/CoreServices/screencaptureui.app":
+            return False
+        if not any(rect == (d.x, d.y, d.w, d.h) for d in displays()):
+            return False
+        x, y, width, height = (float(bounds[k]) for k in ("X", "Y", "Width", "Height"))
+        return ax.click_window_at(x + width / 2, y + height / 2) == window_id
+    except Exception:  # noqa: BLE001 — keep an uncertain window covered
+        return False
+
+
 def _window_stack(window_id: int) -> tuple[int, list[Rect]] | None:
     """(the window's owner pid, the on-screen windows over it — any app's, NEO's overlay, the Dock —
     as rectangles in points), from the window server (about 0.5 ms). None: it couldn't say, or the
@@ -720,6 +745,7 @@ def _window_stack(window_id: int) -> tuple[int, list[Rect]] | None:
         return None
     if info is None:
         return None
+    bounds = next((w.get("kCGWindowBounds") for w in info if w.get("kCGWindowNumber") == window_id), None)
     pid, above, found = 0, [], False
     for w in info:
         try:
@@ -733,7 +759,7 @@ def _window_stack(window_id: int) -> tuple[int, list[Rect]] | None:
             alpha = float(w.get("kCGWindowAlpha", 1) or 0)
         except Exception:  # noqa: BLE001 - a window that won't say where it is: can't tell what it covers
             return None
-        if ww > 0 and hh > 0 and alpha > 0:
+        if ww > 0 and hh > 0 and alpha > 0 and not _capture_overlay(w, (x, y, ww, hh), window_id, bounds):
             above.append((x, y, ww, hh))
     return (pid, above) if found else None
 

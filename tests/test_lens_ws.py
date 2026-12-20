@@ -756,7 +756,8 @@ def test_a_hold_folds_the_notch_before_its_still(monkeypatch, _world):
 
 
 def test_card_commands_from_the_wrong_kind_are_refused(monkeypatch, capsys):
-    from tests.test_ws_keys import TICKET as KEYS_TICKET, _Keys
+    from tests.test_ws_keys import TICKET as KEYS_TICKET
+    from tests.test_ws_keys import _Keys
 
     page_only = ("lens_card_ask", "lens_card_translate", "lens_card_act", "lens_card_continue", "lens_card_listen")
     every = ("lens_card_hello", "lens_card_shown", "lens_card_close", *page_only)
@@ -802,7 +803,8 @@ def test_card_commands_from_the_wrong_kind_are_refused(monkeypatch, capsys):
 
 
 def test_card_messages_never_reach_app_tool_keys_the_bus_or_the_replay(monkeypatch, _world):
-    from tests.test_ws_keys import TICKET as KEYS_TICKET, _Keys
+    from tests.test_ws_keys import TICKET as KEYS_TICKET
+    from tests.test_ws_keys import _Keys
 
     monkeypatch.setenv("NEO_UI_HOST", "notch")
     monkeypatch.setattr(config, "_settings", None)

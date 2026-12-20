@@ -79,6 +79,19 @@ def test_geminis_extra_keys(neo, monkeypatch):
     assert s.gemini_keys == [SAVED_KEY, "AIzaTEST-extra-1111", "AIzaTEST-extra-2222"]
     monkeypatch.setenv("GEMINI_API_KEYS", "AIzaTEST-env-extra-3333")  # the environment's extras win, on their own
     assert neo.settings().gemini_keys == [SAVED_KEY, "AIzaTEST-env-extra-3333"]
+    shown = keystore.sources()["gemini"]
+    assert shown["source"] == "saved" and shown["last4"] == SAVED_KEY[-4:]
+    assert shown["extra"] == 1 and shown["saved_extra"] == 2
+
+
+def test_key_binding_is_checked_against_the_endpoint_from_dotenv(neo):
+    ep = {"id": "custom:dev", "label": "Test", "base_url": "https://studio.example/v1", "model": "m"}
+    neo.store.put(ep["id"], SAVED_KEY, endpoint=ep["base_url"])
+    neo.user_env.write_text(f"NEO_CUSTOM_PROVIDERS='{json.dumps([ep])}'\n")
+    assert neo.settings().custom_keys == {ep["id"]: SAVED_KEY}
+    ep["base_url"] = "https://changed.example/v1"
+    neo.user_env.write_text(f"NEO_CUSTOM_PROVIDERS='{json.dumps([ep])}'\n")
+    assert neo.settings().custom_keys == {}
 
 
 def test_the_store_answers_by_the_keys_own_names_and_the_saved_brains_by_field(neo):

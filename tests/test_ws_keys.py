@@ -200,7 +200,7 @@ def test_open_keys_reaches_neo_apps_shell_one_every_five_seconds(monkeypatch):
         async with _Peer(port, origin=PAGE) as page, _Peer(port) as tool:
             await page.send(cmd="open_keys")
             out["no shell"] = (await page.next("open_keys_result"))["data"]
-            srv._open_keys_at = None
+            assert srv._open_keys_at is None  # no delay when the shell was still starting
             async with _Shell(srv, monkeypatch) as shell:
                 await page.send(cmd="open_keys")
                 out["the notch's page"] = (await page.next("open_keys_result"))["data"]
@@ -218,6 +218,42 @@ def test_open_keys_reaches_neo_apps_shell_one_every_five_seconds(monkeypatch):
         "again at once": {"ok": False, "error": "busy"},
         "a tool": {"ok": False, "error": "forbidden"},
     }
+
+
+def test_notch_host_can_hand_off_to_the_right_shell_and_reopen_after_close(monkeypatch):
+    async def body(srv, port, seen):
+        async with _Shell(srv, monkeypatch) as shell, _Peer(port, role="host") as host:
+            assert await shell.read() == {"t": "host_attached", "attached": True}
+            await shell.say(t="status", accessibility=True, screen_recording=True, open_at_login=False,
+                            version="2.1.0", hotkey="test", shell_pid=7102)
+            assert (await host.next("shell_status"))["data"]["shell_pid"] == 7102
+            async with _Peer(port, origin=PAGE) as page:
+                for _ in range(2):
+                    await page.send(cmd="open_keys")
+                    assert (await page.next("open_keys_result"))["data"] == {"ok": True}
+                    assert (await host.next("keys_opening"))["data"] == {}
+                    assert await shell.read() == {"t": "shell", "action": "settings"}
+                    assert "keys_opening" not in await page.quiet()
+                    srv.shell_said({"t": "keys_closed"})
+
+    _with_server(monkeypatch, body)
+
+
+def test_only_a_new_ticket_replaces_a_stale_window_and_shell_exit_revokes_it(monkeypatch):
+    async def body(srv, port, seen):
+        replacement = "ef" * 32
+        async with _Shell(srv, monkeypatch):
+            srv.shell_said({"t": "keys_ticket", "ticket": TICKET})
+            async with _Keys(port) as old:
+                srv.shell_said({"t": "keys_ticket", "ticket": TICKET})
+                assert (await old.ask(cmd="brains_get", id="same"))["type"] == "brains_detail"
+                srv.shell_said({"t": "keys_ticket", "ticket": replacement})
+                assert await _status(port, TICKET) == "403"
+                assert await _status(port, replacement) == "open"
+        assert srv._keys_ticket is None
+        assert await _status(port, replacement) == "403"
+
+    _with_server(monkeypatch, body)
 
 
 def test_brains_reload_rereads_the_files_for_anyone(monkeypatch, tmp_path):

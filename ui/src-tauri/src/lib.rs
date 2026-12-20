@@ -193,6 +193,7 @@ struct Tray {
 /// What NEO's menu shows, for a host that carries the menu instead (the notch's Settings).
 #[derive(Clone, PartialEq, serde::Serialize)]
 pub struct ShellStatus {
+    shell_pid: u32,
     accessibility: bool,
     screen_recording: bool,
     open_at_login: bool,
@@ -202,6 +203,7 @@ pub struct ShellStatus {
 
 fn status_now(app: &AppHandle) -> ShellStatus {
     ShellStatus {
+        shell_pid: std::process::id(),
         accessibility: perms::accessibility(),
         screen_recording: perms::screen_recording(),
         open_at_login: core::launch_at_login(),
@@ -270,6 +272,9 @@ fn act(app: &AppHandle, action: &str, on: Option<bool>) {
             let _ = app.emit("neo://erase", ());
         }
         "open_at_login" => {
+            if cfg!(debug_assertions) {
+                return; // the preview never changes the installed app's login item
+            }
             // The menu's item toggles; a host says which way.
             let on = on.unwrap_or_else(|| !core::launch_at_login());
             let _ = core::set_launch_at_login(on);
@@ -380,6 +385,7 @@ pub fn run() {
             frame::set_frame,
             native::clipboard_write,
             native::show_quiet,
+            keys::show_keys,
             keys::keys_ticket,
             keys::edit_env_file,
             lens::lens_hello,
@@ -426,7 +432,7 @@ pub fn run() {
             core::sync_launch_at_login();
             // Accessibility + Screen Recording belong to NEO.app: ask once per version, then the
             // menu shows what's missing.
-            perms::ask_once(&app.package_info().version.to_string());
+            perms::ask_once(&app.package_info().version.to_string(), &app.config().identifier);
             let ax_item = MenuItem::with_id(app, "allow_ax", "Allow Accessibility…", !perms::accessibility(), None::<&str>)?;
             let sc_item = MenuItem::with_id(app, "allow_sc", "Allow Screen Recording…", !perms::screen_recording(), None::<&str>)?;
 
@@ -478,7 +484,7 @@ pub fn run() {
             let erase_item = MenuItem::with_id(app, "erase_memory", "Erase NEO's Memory…", true, None::<&str>)?;
             let logs_item = MenuItem::with_id(app, "open_logs", "Open Logs", true, None::<&str>)?;
             let login_item =
-                CheckMenuItem::with_id(app, "open_at_login", "Open at Login", true, core::launch_at_login(), None::<&str>)?;
+                CheckMenuItem::with_id(app, "open_at_login", "Open at Login", !cfg!(debug_assertions), core::launch_at_login(), None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit NEO", true, None::<&str>)?;
             let sep = PredefinedMenuItem::separator(app)?;
             let sep2 = PredefinedMenuItem::separator(app)?;

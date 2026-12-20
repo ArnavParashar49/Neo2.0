@@ -20,7 +20,7 @@ from test_v2_computer_controls import CHESS, run
 from neo2.core.agent import confirm
 from neo2.core.agent.registry import USERS_WORDS, ToolContext, registry
 from neo2.core.providers.base import ImagePart
-from neo2.core.tools.computer import ax, marks, pointer, screen
+from neo2.core.tools.computer import ax, board, marks, pointer, screen
 
 # The fake Mac of the pointer tests (its fixtures, by the same names).
 world = base.world
@@ -47,6 +47,7 @@ def _no_picture(monkeypatch):
 @pytest.fixture
 def new_tools(monkeypatch):
     """The pointer tools as this workstream builds them (pointer.click_tool …), in the registry."""
+    board.forget()  # this fake screen starts with no board from another test
     reg = registry()
     for name, fn in (("click", pointer.click_tool), ("drag", pointer.drag_tool), ("scroll", pointer.scroll_tool)):
         monkeypatch.setattr(reg.get(name), "handler", fn)
@@ -455,6 +456,7 @@ def test_no_picture_for_a_blind_brain_the_users_own_click_or_an_ax_tree_id(world
     assert out.ok and not out.images and not out.effect.looked
     out = run("click", {"x": 612, "y": 540}, ToolContext(user_text="click at 612, 540", origin="user"))
     assert out.ok and not out.images
+    monkeypatch.setattr(marks, "_marked", {})  # earlier test screens can have issued the same id
     e = ax.Element("e777", "AXButton", "Start", "", 600.0, 530.0, 80.0, 24.0, actions=["AXPress"], ref=object())
     monkeypatch.setattr(ax, "get", lambda eid: e if eid == "e777" else None)
     monkeypatch.setattr(ax, "visible_frame", lambda ref: (600.0, 530.0, 80.0, 24.0))
@@ -569,7 +571,8 @@ def test_nothing_changed_is_said_by_one_second_with_two_pictures(monkeypatch, cl
 def test_a_late_sheet_is_caught_between_the_two_pictures(monkeypatch, clock):
     before = _outcome_world(monkeypatch, clock, sheet_at=0.4)
     out = _run_outcome(before)
-    assert out.changed is True and clock["now"] == pytest.approx(0.43) and clock["samples"] == 2  # (was 1.0 s; the 2nd picture confirms it)
+    assert out.changed is True and clock["samples"] == 2
+    assert 0.4 <= clock["now"] <= 0.4 + pointer.SCENE_POLL_S  # first poll after the sheet appeared
 
 
 def test_a_slow_app_cannot_stretch_the_wait(monkeypatch, clock):
@@ -676,3 +679,13 @@ def test_pictures_come_from_the_capture_pipelines_own_shot_when_it_has_one(monke
     img, x0, y0, ppp, w, h = pointer.capture_area((10, 20, 300, 200), "after")
     assert asked == [((10, 20, 300, 200), "after")] and (x0, y0, ppp, w, h) == (10.0, 20.0, 0.5, 600, 400)
     assert img.mime == "image/jpeg"
+
+
+def test_a_window_shot_cannot_click_a_different_window_that_came_in_front(world, monkeypatch):
+    shot = pointer.remember(0, 0, 1, 900, 700, window_id=123)
+    args = {"x": 602, "y": 551, "shot": shot.id}
+    monkeypatch.setattr(ax, "click_window_at", lambda x, y: 321)
+    with pytest.raises(pointer.Refused, match="no longer targets"):
+        pointer.numeric(args, _ctx())
+    monkeypatch.setattr(ax, "click_window_at", lambda x, y: 123)
+    assert pointer.numeric(args, _ctx()).point == (602, 551)

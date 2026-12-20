@@ -32,22 +32,32 @@ pub fn screen_recording() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
-fn marker() -> PathBuf {
+fn marker(identifier: &str) -> PathBuf {
+    // The installed app's prompt does not grant permission to the preview.
+    let file = match identifier {
+        "com.arnav.neo.preview" => "permissions-asked-preview",
+        _ => "permissions-asked",
+    };
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
         .join(".neo")
-        .join("permissions-asked")
+        .join(file)
 }
 
 /// Show macOS's own prompts for whatever is missing — once per app version.
-pub fn ask_once(version: &str) {
+pub fn ask_once(version: &str, identifier: &str) {
+    // The permission checker owns its one explicit request. Status checks must
+    // never trigger the normal first-run prompts or consume the first-run marker.
+    if identifier == "com.arnav.neo.preview" && std::env::var_os("NEO_PREVIEW_PERMISSIONS").is_some() {
+        return;
+    }
     if accessibility() && screen_recording() {
         return;
     }
-    if fs::read_to_string(marker()).map(|v| v.trim() == version).unwrap_or(false) {
+    if fs::read_to_string(marker(identifier)).map(|v| v.trim() == version).unwrap_or(false) {
         return; // asked for this version already: the menu shows what's still missing
     }
-    let _ = fs::create_dir_all(marker().parent().unwrap());
-    let _ = fs::write(marker(), version);
+    let _ = fs::create_dir_all(marker(identifier).parent().unwrap());
+    let _ = fs::write(marker(identifier), version);
     if !accessibility() {
         let opts = CFDictionary::from_CFType_pairs(&[(
             CFString::new("AXTrustedCheckOptionPrompt"),

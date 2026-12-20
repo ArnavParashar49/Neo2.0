@@ -38,7 +38,6 @@ import weakref
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from neo2.core import brainref, keyshape, keystore, logger
 from neo2.core.providers import catalog
@@ -658,14 +657,18 @@ def _notes_for(out: Mapping[str, Any], s: Any) -> dict[str, Any] | None:
     """known_models as it should be saved with these roles: what OpenRouter's list said of each
     model a role (or a Backup) names — what it sees, calls and costs — so a restart still knows.
     None: as saved already."""
-    refs = [out.get(f, getattr(s, f, "")) for f in ("brain", "fast_brain", "eyes_brain")]
+    refs = [out.get(f, getattr(s, f, "")) for f in ("brain", "fast_brain", "eyes_brain", "light_brain", "offline_brain")]
     refs += list(out.get("backup_brains", getattr(s, "backup_brains", None)) or [])
     notes: dict[str, dict[str, Any]] = {}
     for pid in catalog.LEARNS:
         for r in refs:
-            if isinstance(r, str) and catalog.provider_of(r) == pid and (m := catalog.describe(r, s).model):
-                if (got := catalog.learned(pid, m, s)) is not None:
-                    notes.setdefault(pid, {})[m] = got.as_note()
+            if (
+                isinstance(r, str)
+                and catalog.provider_of(r) == pid
+                and (m := catalog.describe(r, s).model)
+                and (got := catalog.learned(pid, m, s)) is not None
+            ):
+                notes.setdefault(pid, {})[m] = got.as_note()
     return notes if notes != (saved().get("known_models") or {}) else None
 
 
@@ -753,13 +756,6 @@ def _key_state(pid: str, s: Any) -> dict[str, Any]:
     return keystore.sources(custom=customs).get(pid) or {"set": False, "source": "none", "last4": None}
 
 
-def _host(url: str) -> str:
-    try:
-        return (urlsplit(url).hostname or "").lower()
-    except ValueError:
-        return ""
-
-
 def wrong_provider(pid: str, key: str | None, endpoint: Any = None) -> str | None:
     """Fixed words when `key`'s own prefix names another provider than the one it would be sent to
     (an Anthropic key in OpenRouter's card, in an endpoint at some other host): it isn't sent at all.
@@ -772,10 +768,10 @@ def wrong_provider(pid: str, key: str | None, endpoint: Any = None) -> str | Non
         cp = endpoint
         if cp is None:
             return None
-        host = _host(cp.base_url)
-        own = catalog.provider(g)
-        own_host = _host(own.base_url) if own is not None else (brainref.TEMPLATE_KEYS.get(g, ("", ""))[1])
-        if cp.template == g or cp.on_device or (own_host and host == own_host):
+        from neo2.core.providers.keycheck import same_origin
+
+        own = catalog.provider(g) or catalog.TEMPLATES.get(g)
+        if cp.on_device or (own is not None and same_origin(own.base_url, cp.base_url)):
             return None
         target = cp.label
     else:
@@ -837,9 +833,6 @@ def _custom_dict(pid: str) -> dict[str, Any] | None:
     return cp.model_dump(mode="json") if cp is not None else None
 
 
-_REFUSING = ("bad_key", "no_access", "no_credit")
-
-
 async def _key_save(cmd: Mapping[str, Any]) -> dict[str, Any]:
     from neo2.core.providers import keycheck, spend
 
@@ -850,26 +843,32 @@ async def _key_save(cmd: Mapping[str, Any]) -> dict[str, Any]:
         return {**base, "error": "invalid"}
     try:
         key = keystore.clean_key(cmd.get("key"))
-        extra_in = cmd.get("extra") or []
+        extra_in = cmd.get("extra", [])
         if not isinstance(extra_in, list) or (extra_in and pid != "gemini") or len(extra_in) > 10:
             raise ValueError("extra")
-        extra = [keystore.clean_key(x) for x in extra_in if str(x or "").strip()]
+        extra = [keystore.clean_key(x) for x in extra_in]
     except ValueError:
         return {**base, "error": "invalid"}
     from neo2.core import logredact
 
     logredact.remember(key, *extra)
-    if why := next((w for k in (key, *extra) if (w := wrong_provider(pid, k, _endpoint_for(pid, None)))), None):
+    endpoint = _endpoint_for(pid, None)
+    if why := next((w for k in (key, *extra) if (w := wrong_provider(pid, k, endpoint))), None):
         return {**base, "error": "wrong_provider", "message": why}
     if cmd.get("test", True) is not False:
-        r = await keycheck.check(pid, key)
-        if r.status in _REFUSING:
+        r = await keycheck.check_for_save(pid, key, extra)
+        if not r.ok:
             return {**base, "error": r.status, "message": r.message}
+        if r.status == "rate_limited":
+            base["warning"] = r.message
     path = _store_path()
     if path is None:
         return {**base, "error": "store_failed"}
     try:
-        await asyncio.to_thread(keystore.FileKeyStore(path).put, pid, key, extra)
+        await asyncio.to_thread(
+            keystore.FileKeyStore(path).put, pid, key, extra if "extra" in cmd else None,
+            endpoint=endpoint.base_url if endpoint else "",
+        )
     except Exception as e:  # noqa: BLE001 — said in fixed words
         log.info(f"[keys] key not saved: {type(e).__name__}")
         return {**base, "error": "store_failed"}
@@ -988,48 +987,33 @@ async def _custom_save(cmd: Mapping[str, Any]) -> dict[str, Any]:
         cp = brainref.CustomProvider.model_validate(data)
     except Exception:  # noqa: BLE001 — never the form's own text back
         return {"ok": False, "provider": None, "error": "invalid"}
-    rest = [x for x in kept if x.get("id") != cp.id]
-    if len(rest) >= brainref.MAX_CUSTOM:
-        return {"ok": False, "provider": cp.id, "error": "too_many"}
     try:
         key = _optional_key(cmd.get("key"))
     except ValueError:
         return {"ok": False, "provider": cp.id, "error": "invalid"}
     if key is not None and (why := wrong_provider(cp.id, key, cp)):
         return {"ok": False, "provider": cp.id, "error": "wrong_provider", "message": why}
-    p = _saved_path()
-    if p is None:
-        return {"ok": False, "provider": cp.id, "error": "store_failed"}
-    # A saved key goes only where it was saved for: an endpoint moved to another scheme, host or port
-    # takes its key again (to this Mac: the old one is dropped — never sent to whatever listens here).
-    from neo2.core.providers import keycheck
+    need_tools = [s.brain, *list(s.backup_brains or ())]
+    if (not cp.tools and any(brainref.parse(ref).brain == cp.id for ref in need_tools)) or (
+        not cp.vision and brainref.parse(s.eyes_brain).brain == cp.id
+    ):
+        return {"ok": False, "provider": cp.id, "error": "in_use"}
+    return await _edit_endpoint(cp.id, cp, key)
 
-    was = next((c for c in getattr(s, "custom_providers", None) or () if c.id == cp.id), None)
-    sp = _store_path()
-    drop_key = False
-    if was is not None and key is None and not keycheck.same_origin(was.base_url, cp.base_url):
-        stored = None
-        try:
-            stored = keystore.FileKeyStore(sp).get(cp.id) if sp is not None else None
-        except Exception:  # noqa: BLE001
-            stored = None
-        if stored is not None:
-            if not cp.on_device:
-                return {"ok": False, "provider": cp.id, "error": "needs_key"}
-            drop_key = True
+
+async def _edit_endpoint(cid: str, cp: brainref.CustomProvider | None, key: str | None = None) -> dict[str, Any]:
+    p, sp = _saved_path(), _store_path()
+    if p is None or sp is None:
+        return {"ok": False, "provider": cid, "error": "store_failed"}
     try:
-        await asyncio.to_thread(keystore.SavedConfig(p).update, {"custom_providers": [*rest, cp.model_dump(mode="json", exclude_none=True)]})
-        if key is not None:
-            if sp is None:
-                raise RuntimeError("no key store")
-            await asyncio.to_thread(keystore.FileKeyStore(sp).put, cp.id, key)
-        elif drop_key and sp is not None:
-            await asyncio.to_thread(keystore.FileKeyStore(sp).remove, cp.id)
+        error = await asyncio.to_thread(keystore.SavedConfig(p).edit_endpoint, keystore.FileKeyStore(sp), cid, cp, key)
     except Exception as e:  # noqa: BLE001
-        log.info(f"[keys] endpoint not saved: {type(e).__name__}")
-        return {"ok": False, "provider": cp.id, "error": "store_failed"}
+        log.info(f"[keys] endpoint unchanged: {type(e).__name__}")
+        error = "store_failed"
+    if error:
+        return {"ok": False, "provider": cid, "error": error}
     await apply()
-    return {"ok": True, "provider": cp.id}
+    return {"ok": True, "provider": cid}
 
 
 async def _custom_remove(cmd: Mapping[str, Any]) -> dict[str, Any]:
@@ -1039,22 +1023,7 @@ async def _custom_remove(cmd: Mapping[str, Any]) -> dict[str, Any]:
         return {"ok": False, "provider": cid, "error": "invalid"}
     if _in_use(cid, s):
         return {"ok": False, "provider": cid, "error": "in_use"}
-    kept = [x for x in saved().get("custom_providers") or [] if isinstance(x, dict)]
-    if not any(x.get("id") == cid for x in kept):
-        return {"ok": False, "provider": cid, "error": "not_found"}
-    p = _saved_path()
-    if p is None:
-        return {"ok": False, "provider": cid, "error": "store_failed"}
-    try:
-        await asyncio.to_thread(keystore.SavedConfig(p).update, {"custom_providers": [x for x in kept if x.get("id") != cid]})
-        sp = _store_path()
-        if sp is not None:
-            await asyncio.to_thread(keystore.FileKeyStore(sp).remove, cid)
-    except Exception as e:  # noqa: BLE001
-        log.info(f"[keys] endpoint not removed: {type(e).__name__}")
-        return {"ok": False, "provider": cid, "error": "store_failed"}
-    await apply()
-    return {"ok": True, "provider": cid}
+    return await _edit_endpoint(cid, None)
 
 
 async def command(cmd: Mapping[str, Any], *, restart: Callable[[], bool] | None = None) -> tuple[str, dict[str, Any]]:

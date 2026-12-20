@@ -36,7 +36,6 @@ _WHERE = {
     "default": "the default",
     "none": "not set",
 }
-_REFUSING = ("bad_key", "no_access", "no_credit")
 
 
 def _settings() -> Any:
@@ -195,13 +194,17 @@ def keys_set(pid: str, *, extra: bool = False, test: bool = True, out: Any = Non
             except ValueError as e:
                 print(f"That one can't be saved: {e}.", file=out)
         logredact.remember(*more)
+        for candidate in more:
+            if why := brains.wrong_provider(pid, candidate):
+                print(f"{why} Nothing saved.", file=out)
+                return 1
     elif extra:
         print("--extra is for Gemini's extra keys only.", file=out)
         return 2
     if test:
-        r = asyncio.run(keycheck.check(pid, key))
+        r = asyncio.run(keycheck.check_for_save(pid, key, more))
         print(r.message, file=out)
-        if r.status in _REFUSING:
+        if not r.ok:
             print("Not saved. (--no-test saves it anyway.)", file=out)
             return 1
     store = _store()
@@ -209,7 +212,7 @@ def keys_set(pid: str, *, extra: bool = False, test: bool = True, out: Any = Non
         print("NEO's key store isn't available here.", file=out)
         return 1
     try:
-        store.put(pid, key, more)
+        store.put(pid, key, more if extra else None, endpoint=cp.base_url if cp else "")
     except (OSError, RuntimeError, ValueError) as e:
         print(f"Not saved: {type(e).__name__}.", file=out)
         return 1

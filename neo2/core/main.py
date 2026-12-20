@@ -241,6 +241,21 @@ def main() -> None:
 
     logredact.install()  # first: no key NEO loads ever reaches core.log whole
     log_to_stdout()  # NEO's status lines, as NEO.app's core.log and the terminal have always shown them
+    if os.getenv("NEO_LAUNCHED_BY_APP") and (token := os.environ.pop("NEO_PREVIEW_BENCHMARK", "")):
+        from neo2.core.selftest import preview
+
+        preview.run(token)
+        return
+    if os.getenv("NEO_LAUNCHED_BY_APP") and (mode := os.getenv("NEO_PREVIEW_PERMISSIONS")):
+        from neo2.core import preview_check
+
+        preview_check.run(mode)
+        return
+    if os.getenv("NEO_LAUNCHED_BY_APP") and (check := os.getenv("NEO_PREVIEW_MIC_CHECK")):
+        from neo2.core.voice import mic_check
+
+        mic_check.run(check)
+        return
     if len(sys.argv) > 1 and sys.argv[1] in ("keys", "brain"):
         from neo2.core.cli_keys import main as keys_main
 

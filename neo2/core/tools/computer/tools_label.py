@@ -9,7 +9,7 @@ import re
 from neo2.core.agent import confirm
 from neo2.core.agent.registry import Choice, Effect, Handoff, ToolContext, ToolOutput, fence
 from neo2.core.reflex import outcomes
-from neo2.core.tools.computer import apps, ax, gates, menus, ocr, phrases, pointer, resolve, wait
+from neo2.core.tools.computer import apps, awareness, ax, gates, menus, ocr, phrases, pointer, resolve, wait
 from neo2.core.tools.computer import input as inp
 from neo2.core.tools.computer._catalog import _p, tool
 
@@ -46,7 +46,8 @@ menus.meaning = _menu_meaning
     ),
     category="computer",
     quiet=True,
-    fast_path=phrases._CLICK_PATHS,
+    fast_path=[(awareness._CLICK.pattern, {"label": awareness.POINTED}, lambda _: awareness.enabled()),
+               *phrases._CLICK_PATHS],
     payload=True,
     by_utterance=True,
 )
@@ -56,6 +57,16 @@ async def click_text(a: dict, c: ToolContext) -> str | ToolOutput:
         return f"Error: click what? '{a.get('label')}' isn't a label I can find."
     if err := gates._needs_input():
         return err
+    aimed = None
+    if c.origin == "user" and label == awareness.POINTED and awareness.enabled():
+        aimed = await asyncio.to_thread(awareness.pointed, c.user_text)
+        if aimed is None:
+            return confirm.ask_user("Which button or link should I click?")
+        if apps.target() and apps.target().casefold() != apps.front_name().casefold():
+            return confirm.ask_user("The pointer is in a different app. Which app should I use?")
+        label = aimed[1].label
+        a = {"label": label}
+        gates._taint(c, "screen")
     # The app NEO works in must be in front — except while NEO's own window is (the user just talked
     # to it) and NEO hasn't worked in an app lately: then the app whose window is in front behind it
     # (ax.working_app) is the one meant. A click sends no keystroke; its target is still checked
@@ -80,6 +91,10 @@ async def click_text(a: dict, c: ToolContext) -> str | ToolOutput:
     if pid and ax.is_neo(pid, app):
         return gates._refuse_protected()
     res = await resolve.ground(a, c, els, frame, bundle=bundle, skip=lambda e: id(e) not in allowed)
+    if aimed is not None and (
+        isinstance(res, resolve.Ambiguous) or not await asyncio.to_thread(awareness.still_pointed, aimed, res.element)
+    ):
+        return confirm.ask_user("I couldn't verify the control under the pointer. What is its label?")
     if isinstance(res, resolve.Ambiguous):
         if res.reason in ("nothing", "no_match"):
             # The user's own words that name no control on screen may name one of the app's menu
@@ -116,6 +131,8 @@ async def click_text(a: dict, c: ToolContext) -> str | ToolOutput:
     mine = await asyncio.to_thread(ax.pid_of, e.ref) if e.ref is not None else 0
     if "AXPress" in e.actions:
         watch = await asyncio.to_thread(ax.press_watch, e, mine) if mine and c.origin in ("agent", "user") else None
+        if aimed is not None and not await asyncio.to_thread(awareness.still_pointed, aimed, e):
+            return confirm.ask_user("The target moved. Which control should I click?")
         pressed = await asyncio.to_thread(ax.press_element, e)
         if not pressed.startswith("Error"):
             effect = None
@@ -164,6 +181,8 @@ async def click_text(a: dict, c: ToolContext) -> str | ToolOutput:
             raise _stayed_behind(t.hits[0].app or app)
     except pointer.Refused as r:
         return gates._refused(c, r)
+    if aimed is not None and not await asyncio.to_thread(awareness.still_pointed, aimed, e):
+        return confirm.ask_user("The target moved. Which control should I click?")
     await asyncio.to_thread(inp.click, *spot)
     outcomes.signature("", resolve.after_press(res, verified=None, bundle=bundle, ctx=c))
     at = "" if blind else f" at {tuple(map(int, spot))}"  # (no coordinates for a brain that can't see)

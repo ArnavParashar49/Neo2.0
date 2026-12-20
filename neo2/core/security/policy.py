@@ -160,14 +160,16 @@ def write_risk(path: str | os.PathLike, base: str | os.PathLike | None = None) -
     p = vs[-1]
     if is_secret(path, base):
         return "it holds secrets"
-    if any(v.exists() for v in vs):
-        return "it already exists and would be overwritten"
-    tmp = [Path("/tmp"), Path("/private/tmp"), Path(os.environ.get("TMPDIR", "/tmp")).resolve()]
+    # A hidden settings file stays protected even if it exists. mkdir/touch can
+    # tolerate an existing path, so the generic overwrite reason cannot mask this.
     for v in vs:
         # Compared case-insensitively (APFS), so take the parts below home by position.
         below = v.parts[len(HOME.parts) :] if _under(v, HOME) else v.parts[1:]
         if any(part.startswith(".") for part in below):
             return "it's a hidden settings file or folder"
+    if any(v.exists() for v in vs):
+        return "it already exists and would be overwritten"
+    tmp = [Path("/tmp"), Path("/private/tmp"), Path(os.environ.get("TMPDIR", "/tmp")).resolve()]
     if _RUNNABLE.search(p.name) or any(_RUNNABLE.search(part) for part in p.parts):
         return "macOS can run or load that kind of file"
     if any(_under(p, HOME / f) for f in _OWN_FOLDERS) or any(_under(p, t) for t in tmp):

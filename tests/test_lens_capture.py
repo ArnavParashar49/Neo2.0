@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from neo2.core.lens import capture
-from neo2.core.tools.computer import screen, sck
+from neo2.core.tools.computer import sck, screen
 from tests.test_eyes_capture import FakeSCK
 
 

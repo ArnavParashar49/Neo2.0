@@ -44,6 +44,8 @@ no_app). The other way, the shell reports what the menu shows, over the same soc
 reads it in the hello's "shell" and in a `shell_status` event when it changes:
 {running: true, app, accessibility, screen_recording, open_at_login, version, hotkey} — `app` says
 whether NEO.app's shell is there at all (a core run by hand has none; the rest is then null).
+New shells also supply shell_pid so the host can yield activation to the specific running app.
+When the chat opens Brains & Keys, only the native host receives keys_opening with an empty payload.
 The hello's "host_attached" (and a `host_attached` event) says whether a host is connected:
 NEO.app hides its menu-bar item only while one is (the shell hears it over its socket too, with
 where the UI lives: `ui_host`). None of this goes through NEO.app's page: with NEO in the notch
@@ -212,6 +214,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -222,6 +225,9 @@ from neo2.core import brains, health
 from neo2.core.agent import confirm
 from neo2.core.config import settings
 from neo2.core.events import bus
+
+# Keep the admitted connection's kind separate from fields the caller can supply.
+command_client: ContextVar[str] = ContextVar("command_client", default="local")
 
 # A port probe or a half-open socket isn't a websocket client; don't dump a traceback for it.
 logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
@@ -498,6 +504,10 @@ class UIServer:
         """Ask NEO.app's shell to open the Brains & Keys window (its "settings" action)."""
         went = self._to_shell({"t": "shell", "action": "settings"})
         if went:
+            # NotchHub can own keyboard focus while the chat is hosted in its
+            # floating panel. Only the native host needs to hand it back.
+            event = json.dumps({"type": "keys_opening", "data": {}, "ts": time.time()})
+            self._send_all(event, lambda cl: cl.kind == "host")
             print("[ui] shell: settings (Brains & Keys)")
         return went
 
@@ -514,6 +524,8 @@ class UIServer:
             print("[ui] a Brains & Keys ticket was ignored: not one the shell makes")
             return
         if ticket != self._keys_ticket:
+            if self._keys_ticket is not None:
+                self._keys_closed()
             self._keys_ticket = ticket
             print("[ui] Brains & Keys is open: its ticket came from NEO.app's shell")
 
@@ -522,6 +534,7 @@ class UIServer:
         if self._keys_ticket is not None:
             print("[ui] Brains & Keys closed: its ticket is revoked")
         self._keys_ticket = None
+        self._open_keys_at = None
         for c, cl in list(self._clients.items()):
             if cl.kind == "keys":
                 self._gone(c)
@@ -531,6 +544,8 @@ class UIServer:
 
     async def _keys_ask(self, cl: _Client, cmd: dict[str, Any]) -> None:
         """One of Brains & Keys' commands, from the window: its answer goes to it alone."""
+        if self._keys_client() is not cl:
+            return  # The originating window closed before the scheduled command ran.
         name = str(cmd.get("cmd") or "")
         type_, data = await brains.command(cmd, restart=self.restart)
         self._send_to(cl, type_, data)
@@ -549,8 +564,9 @@ class UIServer:
         elif self._open_keys_at is not None and now - self._open_keys_at < _OPEN_KEYS_S:
             error = "busy"
         else:
-            self._open_keys_at = now
             error = "" if self.open_keys() else "no_app"
+            if not error:
+                self._open_keys_at = now
         self._send_to(cl, "open_keys_result", {"ok": not error, **({"error": error} if error else {})})
         if error:
             print(f"[ui] open_keys: {error} (from a {cl.kind})")
@@ -722,7 +738,10 @@ class UIServer:
         NEO.app's shell last reported — null where no shell has."""
         st = self._shell or {}
         keys = ("accessibility", "screen_recording", "open_at_login", "version", "hotkey")
-        return {"running": True, "app": self._shell is not None, **{k: st.get(k) for k in keys}}
+        snapshot = {"running": True, "app": self._shell is not None, **{k: st.get(k) for k in keys}}
+        if "shell_pid" in st:
+            snapshot["shell_pid"] = st["shell_pid"]
+        return snapshot
 
     def _tell(self, type_: str, data: dict[str, Any]) -> None:
         """To every client connected now — not the bus, not the replay."""
@@ -764,6 +783,7 @@ class UIServer:
         if self._link is not link:
             return
         self._link = None
+        self._keys_closed()
         self._esc_told = False
         if (lens_live := _lens()) is not None:
             lens_live.shell_gone()  # nobody shows the overlay any more
@@ -806,8 +826,14 @@ class UIServer:
             return
         version, hotkey = str(msg.get("version") or "")[:32], str(msg.get("hotkey") or "")[:16]
         status = {**flags, "version": version, "hotkey": hotkey}
+        # The shell that actually owns this core can be NEO or NEO Preview.
+        # Never take a process ID from a WebSocket client.
+        pid = msg.get("shell_pid")
+        if type(pid) is int and 0 < pid <= 2**31 - 1:
+            status["shell_pid"] = pid
         if status != self._shell:
             self._shell = status
+            print(f"[shell] Accessibility={flags['accessibility']} Screen Recording={flags['screen_recording']}")
             self._tell("shell_status", self.shell_snapshot())
 
     def _host_changed(self, attached: bool) -> None:
@@ -1166,15 +1192,18 @@ class UIServer:
                 if kind == "state":
                     cl.send_json(json.dumps({"type": "state", "data": {"state": bus().state.value}}))
                     continue
-                asyncio.create_task(self._safe(cmd))
+                asyncio.create_task(self._safe(cmd, client=cl.kind))
         finally:
             self._gone(c)
             drain.cancel()
 
-    async def _safe(self, cmd: dict[str, Any]) -> None:
+    async def _safe(self, cmd: dict[str, Any], *, client: str = "local") -> None:
+        source = command_client.set(client)
         try:
             await self._on_command(cmd)
         except Exception as e:  # noqa: BLE001
             from neo2.core.logredact import redact
 
             await bus().publish("error", message=redact(str(e)))  # (every client hears it: no key in it)
+        finally:
+            command_client.reset(source)

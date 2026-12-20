@@ -30,7 +30,7 @@ TITLE_BAR = 28.0  # its title bar: drawn anew when the window becomes key
 BOARD = (255.0, 186.0)  # a board cell deep in the content (the self-test's cell 6,1)
 UNDER_TITLE = (400.0, 110.0)  # content just under the title bar: a look around it takes the title bar in
 Win = types.SimpleNamespace  # a window as the window server has it: pid, owner, layer, frame
-_REAL = {n: getattr(ax, n, None) for n in ("windows_at", "key_window", "is_key")}  # (the suite fakes them in every test)
+_REAL = {n: getattr(ax, n, None) for n in ("windows_at", "key_window", "is_key", "hit")}  # (the suite fakes them in every test)
 
 
 def inside(r, x, y):
@@ -435,3 +435,15 @@ def test_two_points_are_in_the_same_window_when_one_is_on_a_sheet_of_it(monkeypa
     assert ax.same_window(ax.Hit(pid=TEST, window="win"), ax.Hit(pid=TEST, window="sheet")) is True
     assert ax.same_window(ax.Hit(pid=TEST, window="win"), ax.Hit(pid=TEST, window="other")) is False
     assert ax.same_window(ax.Hit(pid=TEST, window="win"), ax.Hit(pid=TEST)) is None  # (nothing to tell by)
+
+
+def test_a_bare_window_is_its_own_ax_hit_target(monkeypatch):
+    win = object()
+    monkeypatch.setattr(ax, "_element_at", lambda x, y: win)
+    monkeypatch.setattr(ax, "pid_of", lambda el: TEST)
+    monkeypatch.setattr(ax, "_running", lambda pid: None)
+    monkeypatch.setattr(ax, "_read_text", lambda *a: {"AXRole": "AXWindow", "AXWindow": None})
+    monkeypatch.setattr(ax, "_label_of", lambda *a: "")
+    monkeypatch.setattr(ax, "_read", lambda *a: {"AXRole": "AXWindow", "AXChildren": []})
+    monkeypatch.setattr(ax, "_blocked", lambda *a: "")
+    assert _REAL["hit"](*BOARD).window is win
