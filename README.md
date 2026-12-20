@@ -35,10 +35,10 @@ NEO also handles **music playback**, weather, clocks, timers, volume, brightness
 **Two apps, one interface.** Run NEO and [NotchHub](https://github.com/ArnavParashar49/NotchHub) on the same Mac. NotchHub connects to the running NEO service locally. The pixel fox raises its ears when NEO listens, picks up a magnifying glass during searches and signals when a decision needs your attention.
 
 <p align="center">
-  <img width="315" alt="NotchHub panel with a completed browser task and a button to reopen it" src="https://raw.githubusercontent.com/ArnavParashar49/NotchHub/4f1f01739a0bad577ceb433db42d0e60f88e08d4/shots/notch-design/01-compact-340x300.png">
-  &nbsp;
-  <img width="315" alt="Example approval card in the notch with Allow and Cancel buttons" src="https://raw.githubusercontent.com/ArnavParashar49/NotchHub/4f1f01739a0bad577ceb433db42d0e60f88e08d4/shots/notch-design/05-needs-your-ok-340x300.png">
-  <br><sub>NotchHub interface examples · <a href="https://github.com/ArnavParashar49/NotchHub/blob/main/shots/notch-qa/fox-poses-snapshots.png">See the fox’s poses</a></sub>
+  <img width="31%" alt="Listening. The NotchHub fox perks up and the notch lights up blue." src="docs/images/notchhub-listening.png">
+  <img width="31%" alt="Searching. The fox holds a magnifying glass while NEO looks something up." src="docs/images/notchhub-searching.png">
+  <img width="31%" alt="Needs your OK. A red exclamation mark appears beside the fox while NEO waits for approval." src="docs/images/notchhub-confirming.png">
+  <br><sub>Close-ups of the NotchHub fox as NEO listens, searches and waits for your approval.</sub>
 </p>
 
 1. Install NEO with the script below. It builds the interface that NotchHub loads.
