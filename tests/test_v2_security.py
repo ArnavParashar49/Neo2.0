@@ -163,6 +163,18 @@ def test_new_files_in_the_users_folders_need_no_ok_but_everything_risky_does(hom
     assert "outside" in policy.write_risk(home / "random/new.txt")
 
 
+def test_temp_root_cannot_grant_access_to_an_entire_home(home, monkeypatch):
+    private = home / "Library" / "Preferences" / "new.txt"
+    for root in (home.parent, home):
+        monkeypatch.setenv("TMPDIR", str(root))
+        assert "outside" in policy.write_risk(private)
+        assert not policy.shell_is_read_only("mkdir Library/LaunchAgents/new", cwd=home)
+        assert policy.write_risk(home / "Documents" / "draft.txt") == ""
+    monkeypatch.setenv("TMPDIR", str(home / "scratch"))
+    assert policy.write_risk(home / "scratch" / "temporary.txt") == ""
+    assert "outside" in policy.write_risk(private)
+
+
 def test_write_edit_and_read_follow_the_rules(home):
     from neo2.core.tools.computer import shell
 

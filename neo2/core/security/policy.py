@@ -172,7 +172,12 @@ def write_risk(path: str | os.PathLike, base: str | os.PathLike | None = None) -
     tmp = [Path("/tmp"), Path("/private/tmp"), Path(os.environ.get("TMPDIR", "/tmp")).resolve()]
     if _RUNNABLE.search(p.name) or any(_RUNNABLE.search(part) for part in p.parts):
         return "macOS can run or load that kind of file"
-    if any(_under(p, HOME / f) for f in _OWN_FOLDERS) or any(_under(p, t) for t in tmp):
+    if any(_under(p, HOME / f) for f in _OWN_FOLDERS):
+        return ""
+    # A sandbox may place an entire home inside its temporary directory.
+    # Only a distinct scratch folder can grant access inside that home.
+    home = _resolved(HOME)
+    if any(_under(p, t) and not (_under(home, t) and _under(p, home)) for t in tmp):
         return ""
     return "it's outside your Desktop, Documents and Downloads folders"
 
