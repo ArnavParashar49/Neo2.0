@@ -24,7 +24,9 @@ GitHub = "https://github.com/ArnavParashar49"
 LinkedIn = "https://www.linkedin.com/in/arnavparashar49/"
 
 [project.optional-dependencies]
-dev = ["pytest", "pytest-asyncio", "ruff", "mypy"]
+# pytest 9.2 deletes attributes forwarded by computer._Package on teardown.
+# Recheck test_computer_split and test_early_look together before upgrading.
+dev = ["pytest==9.1.1", "pytest-asyncio==1.4.0", "ruff", "mypy"]
 train = ["datasets"]  # python -m neo2.core.reflex.hf_data (Laya's Hugging Face training rows)
 # brains: a vendor SDK is imported only when its provider is built
 gemini = ["google-genai>=2.20"]

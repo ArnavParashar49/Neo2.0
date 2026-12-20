@@ -123,7 +123,7 @@ def test_the_extras():
         assert heavy == [], (extra, heavy)
     for extra in EXTRAS:  # every neo2[...] names real extras
         _flat(extra)
-    assert set(EXTRAS["dev"]) == {"pytest", "pytest-asyncio", "ruff", "mypy"}
+    assert set(EXTRAS["dev"]) == {"pytest==9.1.1", "pytest-asyncio==1.4.0", "ruff", "mypy"}
     assert EXTRAS["train"] == ["datasets"]
 
 

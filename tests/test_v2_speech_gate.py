@@ -89,9 +89,11 @@ def voice(monkeypatch):
     monkeypatch.setattr(config, "_settings", None)
     monkeypatch.setattr(events, "_bus", EventBus())
     ran = []
+    invoked = asyncio.Event()
 
     async def fake_invoke(self, name, args, ctx):
         ran.append((name, dict(args)))
+        invoked.set()
         return ToolOutput(f"did {name}", ok=True)
 
     monkeypatch.setattr(Registry, "invoke", fake_invoke)
@@ -116,6 +118,7 @@ def voice(monkeypatch):
     v._live = FakeLive()
     v._listening = True  # a spoken conversation: the user said "Neo" (not a session typed words opened)
     v.ran, v.lane = ran, lane
+    v.invoked = invoked
     return v
 
 
@@ -767,12 +770,18 @@ def test_preview_youtube_followup_beats_a_model_search(window_voice, finished):
     assert voice.ran == [("open_app", {"target": "YouTube"}), ("screen", "play the first video")]
 
 
-def test_preview_youtube_launch_during_transcription_keeps_the_second_step(window_voice):
+def test_preview_youtube_launch_during_transcription_keeps_the_second_step(window_voice, monkeypatch):
+    from neo2.core.decide import inventory
+
+    # An unfinished app name can only launch early if an installed app matches.
+    monkeypatch.setattr(inventory, "snapshot", lambda: [inventory.App("test.player", "YouTube", "/test.app")])
     voice = window_voice
 
     async def run():
         ub, mb = await feed(voice, heard("Open YouTube", finished=False),
-                            call("open_url", {"url": "https://www.youtube.com/"}))
+                            call("open_url", {"url": "https://www.youtube.com/"}), settle=0)
+        # The first invocation must precede the next simulated transcript packet.
+        await asyncio.wait_for(voice.invoked.wait(), timeout=1)
         assert voice.ran == [("open_app", {"target": "YouTube"})]
         for packet in (heard(" and play the first video."), call("play_music", {"query": "first video"}, "c2"), DONE):
             await voice._on_message(packet, ub, mb, voice._live)
@@ -780,6 +789,35 @@ def test_preview_youtube_launch_during_transcription_keeps_the_second_step(windo
 
     asyncio.run(run())
     assert voice.ran == [("open_app", {"target": "YouTube"}), ("screen", "play the first video")]
+
+
+def test_uninstalled_prefix_waits_for_the_complete_address(window_voice, monkeypatch):
+    from neo2.core.agent import early, screen_task
+    from neo2.core.agent.loop import AgentResult
+    from neo2.core.decide import inventory
+
+    voice = window_voice
+    monkeypatch.setattr(inventory, "snapshot", lambda: [])
+    plans = []
+
+    async def planned(task, ctx, *args, **kwargs):
+        plans.append((task.launch, task.goal))
+        return AgentResult("ok")
+
+    monkeypatch.setattr(screen_task, "run", planned)
+
+    async def run():
+        ub, mb = await feed(voice, heard("Open Garden", finished=False),
+                            call("open_app", {"target": "Garden"}), settle=0)
+        await early.early().settled()
+        assert not voice.ran and not plans
+        for packet in (heard(" dot test and click the Oaks link."), DONE):
+            await voice._on_message(packet, ub, mb, voice._live)
+        await asyncio.gather(*voice._tool_tasks.values())
+
+    asyncio.run(run())
+    assert not voice.ran
+    assert plans == [(("open_url", {"url": "Garden.test"}), "click the Oaks link")]
 
 
 def test_stop_cancels_partial_and_its_late_final_marker(voice):

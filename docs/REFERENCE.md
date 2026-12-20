@@ -349,9 +349,14 @@ tests/          2,100+ tests, no network or real model (tests/sdk: the library)
 
 ## Development
 
+For the full macOS suite, use Python 3.12 with the same test dependencies as CI. The control tests also check the MCP server’s tools.
+
 ```bash
+uv venv --python 3.12
+uv pip install -r requirements.lock
+uv pip install -c requirements.lock -e ".[dev,mcp]"
 .venv/bin/python -m pytest -q
-ruff check . && ruff format .
+.venv/bin/ruff check neo neo2 tests scripts
 cd ui && npx tsc --noEmit && (cd src-tauri && cargo check)
 ```
 

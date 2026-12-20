@@ -48,12 +48,14 @@ class Channel:
     def __init__(self) -> None:
         self.sent: list[tuple[str, dict]] = []
         self.frames = 0
+        self.first_frame = asyncio.Event()
 
     def camera_send(self, type_: str, data: dict, *, recent: bool = False) -> None:
         self.sent.append((type_, json.loads(json.dumps(data))))
 
     def camera_frame(self, payload: bytes, who) -> None:
         self.frames += 1
+        self.first_frame.set()
 
     def states(self) -> list[dict]:
         return [d for t, d in self.sent if t == "camera_state"]
@@ -184,7 +186,8 @@ async def test_what_am_i_holding_end_to_end(neo):
     last = neo.channel.states()[-1]
     assert last["answer"] == r.text and "cup" in last["labels"]
     assert not neo.chats  # no text brain was asked
-    await asyncio.sleep(0.1)
+    # Wait for the simulated preview to arrive, including on a busy runner.
+    await asyncio.wait_for(neo.channel.first_frame.wait(), timeout=2)
     assert camera_live.on and neo.channel.frames >= 1  # the live preview streams meanwhile
     # No picture ever rode the card's JSON.
     assert all("jpeg" not in json.dumps(d).lower() for _, d in neo.channel.sent)
