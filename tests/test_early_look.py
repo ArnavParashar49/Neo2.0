@@ -78,6 +78,7 @@ def world(monkeypatch):
     w = types.SimpleNamespace(
         front=("Quillpad", 101), installed=installed, scanned=True, walks=0, shots=0, walk_s=0.0,
         switch_to=None, capture=_png(800, 600), trees={}, above=[], region_shots=[], web=False, deadlines=[],
+        web_settle=time.sleep,
     )
 
     def snapshot(app=None, *, max_lines=250, deadline_s=None):
@@ -88,7 +89,7 @@ def world(monkeypatch):
             # a Chromium or Electron app: its web tree is switched on by this walk and held (ax._expose_web),
             # and needs a moment to fill in first
             ax._web_held[pid] = (None, [], None)
-            time.sleep(ax._WEB_SETTLE_S)
+            w.web_settle(ax._WEB_SETTLE_S)
         if w.walk_s:
             time.sleep(w.walk_s)
         els = [
@@ -496,6 +497,7 @@ async def test_a_look_not_ready_by_its_deadline_is_dropped(world, monkeypatch):
     assert await prefetch.collect(p, ["ax_tree"]) is None
     assert time.monotonic() - t < 0.25  # the first call never waits for a slow app
     assert world.deadlines[-1] == 0.05  # (and the walk itself was told to end by then: the AX core stops it)
+    dropped = p.task
     # …and that app's next requests don't wait for it at all, for a while
     walks = world.walks
     t = time.monotonic()
@@ -506,6 +508,7 @@ async def test_a_look_not_ready_by_its_deadline_is_dropped(world, monkeypatch):
     world.walk_s = 0.0
     p = prefetch.start("in quillpad, press new page", _decision(tool="click_text"))
     assert await prefetch.collect(p, ["ax_tree"]) is not None
+    await dropped  # the abandoned worker must finish before its fake AX world is torn down
 
 
 async def test_a_web_apps_one_time_settle_is_waited_out_and_never_held_against_it(world, monkeypatch):
@@ -514,16 +517,33 @@ async def test_a_web_apps_one_time_settle_is_waited_out_and_never_held_against_i
     still taken, and the app's next requests get theirs as fast as any."""
     _env(monkeypatch, "NEO_PREFETCH_LOOK_S", "0.2")
     monkeypatch.setattr(ax, "_WEB_SETTLE_S", 0.3)
-    world.web, world.walk_s = True, 0.02
+    # Keep the fake tree pending until collect checks for a first-use allowance.
+    # Measure the deadlines it grants, independent of the runner's sleep jitter.
+    ready = threading.Event()
+    settling = prefetch._settling
+
+    def settle(seconds):
+        assert ready.wait(timeout=2), "collect never checked the new web tree"
+
+    def check_tree(pending):
+        extra = settling(pending)
+        ready.set()
+        return extra
+
+    world.web, world.web_settle = True, settle
+    monkeypatch.setattr(prefetch, "_settling", check_tree)
     d = _decision(tool="click_text")
-    t = time.monotonic()
-    first = await prefetch.collect(prefetch.start("in quillpad, press new page", d), ["ax_tree"])
-    assert first is not None and 101 in ax._web_held
-    assert time.monotonic() - t < 0.2 + 0.3 + 0.15  # the deadline, plus that settle once at most
+    pending = prefetch.start("in quillpad, press new page", d)
+    deadline = pending.deadline
+    first = await prefetch.collect(pending, ["ax_tree"])
+    assert first is not None and ready.is_set() and 101 in ax._web_held
+    assert pending.deadline - deadline == pytest.approx(0.3)
     assert 101 not in prefetch._slow_until
-    t = time.monotonic()
-    again = await prefetch.collect(prefetch.start("in quillpad, press new page", d), ["ax_tree"])
-    assert again is not None and world.walks == 2 and time.monotonic() - t < 0.2
+    again = prefetch.start("in quillpad, press new page", d)
+    deadline = again.deadline
+    assert await prefetch.collect(again, ["ax_tree"]) is not None
+    assert world.walks == 2 and world.deadlines == [0.2, 0.2]
+    assert again.deadline == deadline and settling(again) == 0
 
 
 async def test_a_web_app_slow_beyond_its_settle_is_still_skipped(world, monkeypatch):

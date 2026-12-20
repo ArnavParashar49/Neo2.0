@@ -356,7 +356,7 @@ uv venv --python 3.12
 uv pip install -r requirements.lock
 uv pip install -c requirements.lock -e ".[dev,mcp]"
 .venv/bin/python -m pytest -q
-.venv/bin/ruff check neo neo2 tests scripts
+.venv/bin/ruff check neo neo2 tests scripts  # neo2-codemod: keep (check the neo compatibility shim too)
 cd ui && npx tsc --noEmit && (cd src-tauri && cargo check)
 ```
 
