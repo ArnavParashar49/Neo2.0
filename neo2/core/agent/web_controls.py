@@ -41,6 +41,19 @@ def same_site(url, start):
                 and urlsplit(url).username is None and urlsplit(start).username is None)
 
 
+async def _close_browser_item(owner, item):
+    """The user can close Chromium between a page event and its cleanup task."""
+    if owner is not _instance or not owner.is_connected():
+        return
+    try:
+        await item.close()
+    except Exception as exc:
+        # A close notification can run before Playwright delivers "disconnected".
+        # Leave shutdown to the browser. Never log a popup URL or query string.
+        if owner is _instance and owner.is_connected():
+            log.debug("[public-page] close during browser teardown (%s)", type(exc).__name__)
+
+
 async def _new_page(*, scale=1, local=False):
     """Reuse Chromium, isolate cookies and permissions from both personal and NEO profiles."""
     global _driver, _instance
@@ -55,18 +68,22 @@ async def _new_page(*, scale=1, local=False):
             _instance = await _driver.chromium.launch(headless=False)
             registered = await owned_browser.register(_instance)
             log.info("[public-page] verified browser for screen control=%s", registered)
-        ctx = await _instance.new_context(
+        owner = _instance
+        ctx = await owner.new_context(
             viewport=browser._VIEWPORT, accept_downloads=local, service_workers="block",
             device_scale_factor=scale,
         )
-        ctx.set_default_timeout(2000)
-        ctx.set_default_navigation_timeout(_NAVIGATION_MS)
-        await ctx.route("**/*", (lambda route: route.abort()) if local else browser._only_the_web)
-        page = await ctx.new_page()
+        try:
+            ctx.set_default_timeout(2000)
+            ctx.set_default_navigation_timeout(_NAVIGATION_MS)
+            await ctx.route("**/*", (lambda route: route.abort()) if local else browser._only_the_web)
+            page = await ctx.new_page()
+        except BaseException:
+            await _close_browser_item(owner, ctx)
+            raise
         page.on("close", lambda *_: _pages.pop(page, None))
-        page.on("popup", lambda other: asyncio.create_task(other.close()))
-        page.on("close", lambda *_: asyncio.create_task(ctx.close())
-                if _instance and _instance.is_connected() else None)
+        page.on("popup", lambda other: asyncio.create_task(_close_browser_item(owner, other)))
+        page.on("close", lambda *_: asyncio.create_task(_close_browser_item(owner, ctx)))
         return page
 
 

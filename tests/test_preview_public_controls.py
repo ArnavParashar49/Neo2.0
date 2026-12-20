@@ -16,6 +16,21 @@ SENTENCE = "Translate “Les fleurs sont prêtes.” from French to Portuguese. 
 SELECTION = "Copy the first four authors and dates into the open Small Writer file Festival.txt and save it."
 
 
+async def test_page_cleanup_handles_browser_exit_and_never_follows_a_replacement(monkeypatch):
+    owner = Mock()
+    owner.is_connected.return_value = True
+    monkeypatch.setattr(controls, "_instance", owner)
+    item = Mock(close=AsyncMock(side_effect=RuntimeError("browser already closed")))
+    await controls._close_browser_item(owner, item)
+    item.close.assert_awaited_once()
+    owner.is_connected.return_value = False
+    await controls._close_browser_item(owner, item)
+    owner.is_connected.return_value = True
+    monkeypatch.setattr(controls, "_instance", Mock())
+    await controls._close_browser_item(owner, item)
+    item.close.assert_awaited_once()
+
+
 @pytest.mark.parametrize("url,allowed", [
     ("https://catalog.example/home/index?locale=fr", True),
     ("https://catalog.example:8181/stories", False), ("https://attacker.example/", False),
