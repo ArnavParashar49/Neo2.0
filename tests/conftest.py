@@ -173,8 +173,21 @@ def _no_real_screen(monkeypatch):
     picture before and after) and ask macOS whether events may be posted: in the suite nothing is
     under any point, no picture can be taken, one 1512×982 display, and posting is allowed. A test
     that needs a world fakes these itself."""
-    from neo2.core.tools.computer import ax, pointer, screen
-    from neo2.core.tools.computer import input as inp
+    # The wait after an app opens reads the front app and its focus: in the suite, it is ready at once.
+    from neo2.core.agent import settle
+
+    monkeypatch.setattr(settle, "probe", lambda app, typing: settle.Ready(True, True, True))
+    # NEO's early first look (neo2.core.agent.prefetch) reads the front app and its window on its own: off,
+    # so no test that reaches Session._agent reads this Mac's screen. tests/test_early_look.py opts in.
+    monkeypatch.setenv("NEO_PREFETCH_LOOK", "0")
+
+    try:
+        from neo2.core.tools.computer import ax, pointer, screen
+        from neo2.core.tools.computer import input as inp
+    except ModuleNotFoundError as exc:
+        if exc.name == "AppKit":  # Portable SDK install has no macOS screen or input tools to fake.
+            return
+        raise
 
     monkeypatch.setattr(inp, "can_post", lambda: True)
     monkeypatch.setattr(ax, "hit", lambda x, y: ax.Hit())
@@ -200,13 +213,6 @@ def _no_real_screen(monkeypatch):
 
     monkeypatch.setattr(apps, "_target", None)
     monkeypatch.setattr(focus, "hosts_shell", lambda pid, depth=3: False)
-    # The wait after an app opens reads the front app and its focus: in the suite, it is ready at once.
-    from neo2.core.agent import settle
-
-    monkeypatch.setattr(settle, "probe", lambda app, typing: settle.Ready(True, True, True))
-    # NEO's early first look (neo2.core.agent.prefetch) reads the front app and its window on its own: off,
-    # so no test that reaches Session._agent reads this Mac's screen. tests/test_early_look.py opts in.
-    monkeypatch.setenv("NEO_PREFETCH_LOOK", "0")
 
 
 @pytest.fixture(autouse=True)
