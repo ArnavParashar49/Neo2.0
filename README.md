@@ -1,6 +1,3 @@
-<p align="center">
-  <img src="assets/icon.png" width="100" height="100" alt="NEO's pixel-art Mac">
-</p>
 
 <h1 align="center">NEO 2.0</h1>
 <p align="center"><strong>Talk to your Mac. Point at something on screen. Ask NEO to get it done.</strong></p>
